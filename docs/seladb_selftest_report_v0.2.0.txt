@@ -1,0 +1,22 @@
+简控 v0.2.0（原极简远程）自检报告
+
+本版改动：应用改名“简控”、versionCode 11 / versionName 0.2.0、新增自适应/传统应用图标；主体功能（扫描 ADB、侧边可拖动按键、临时密钥、系统自动码率）与 v0.1.9 相同。
+
+临时密钥 3 轮独立进程 mock 自检（重跑）：
+ROUND 1 >> [status] 等待目标机授权：请在目标机弹窗点“允许”（每次连接都会重新弹一次） | RESULT banner=device::mock-pub | [status] ADB 连接断开: EOFException
+ROUND 2 >> [status] 等待目标机授权：请在目标机弹窗点“允许”（每次连接都会重新弹一次） | RESULT banner=device::mock-pub
+ROUND 3 >> [status] 等待目标机授权：请在目标机弹窗点“允许”（每次连接都会重新弹一次） | RESULT banner=device::mock-pub
+STATE {'pub_count': 3, 'sig_fail': 3, 'fps': ['f04d21a1edd5', '3c2636179d11', '8e049e4c87ba'], 'errors': []}
+FRESH_KEY_AUTH_TEST PASS
+
+图标生成记录：
+- 工具：image_gen，model_version=seedream_5.5，transparent=true，1024x1024 请求（实际输出 1536x1536 RGBA），PE 注明“透明背景生成”。
+- 原图：https://aka.doubaocdn.com/s/DdulTwu0KI
+- 母版合成：Pillow 将透明主体裁掉边缘噪点后按 60% 宽度居中叠在 #0A1220→#143342 圆角深蓝底上，输出 icon_1024.png。
+- 自适应前景：内容缩至 60/108 安全区，透明底；背景用 drawable 渐变。
+- 传统/前景资源转 WebP（quality=92, alpha_quality=100）减小体积。
+
+静态验证：
+- javac/R8 编译通过；v2/v3 验签通过；aapt2 确认 label='简控'、icon=res/mipmap-anydpi-v26/ic_launcher.xml、vc11/0.2.0、仅 INTERNET。
+- 静态 QA 26/26。
+- 未真机实测：桌面图标遮罩效果与改名显示需真机确认。

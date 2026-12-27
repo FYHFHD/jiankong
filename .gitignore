@@ -1,0 +1,20 @@
+# 构建产物
+/build/
+/client/assets/jkc_simple_server.dex
+简控-v0.2.0-unsigned.apk
+简控-v0.2.0.apk
+*.idsig
+*.apk
+
+# 本地签名材料（切勿提交）
+*.keystore
+*.jks
+*.p12
+keystore.properties
+local.properties
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
+*.iml

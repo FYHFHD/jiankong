@@ -1,0 +1,4 @@
+-keep class com.jkc.remote.simple.MainActivity { <init>(); }
+-dontwarn android.**
+-dontwarn java.**
+-dontwarn javax.**

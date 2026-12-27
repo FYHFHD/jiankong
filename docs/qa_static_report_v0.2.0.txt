@@ -1,0 +1,33 @@
+简控 v0.2.0 静态 QA 报告
+
+APK: jkc-selfremote/简控-v0.2.0.apk
+大小: 115963 bytes（v0.1.9 为 41178 bytes，增加 74785 bytes 为图标资源）
+SHA-256: 0c15460693e4abbf80e65f0a1248e4d0f3a7fb0e230fcc35822ef11ea9195074
+
+[PASS 01] 包名 com.jkc.remote.simple（保持不变，可覆盖安装）
+[PASS 02] versionCode=11 versionName=0.2.0
+[PASS 03] minSdkVersion=24 targetSdkVersion=28
+[PASS 04] 权限仅 INTERNET
+[PASS 05] application label='简控'（aapt2 dump badging）
+[PASS 06] application icon=res/mipmap-anydpi-v26/ic_launcher.xml（adaptive icon）
+[PASS 07] 自适应图标 XML：background=@drawable/ic_launcher_bg（#0A1220→#143342 渐变），foreground=@mipmap/ic_launcher_fg
+[PASS 08] 传统图标：mipmap-mdpi/hdpi/xhdpi/xxhdpi/xxxhdpi 的 ic_launcher.webp（48/72/96/144/192px，圆角深蓝底）
+[PASS 09] 自适应前景：mipmap-mdpi/hdpi/xhdpi/xxhdpi/xxxhdpi 的 ic_launcher_fg.webp（108/162/216/324/432px，透明底，内容 60/108 安全区）
+[PASS 10] 图标资源已用 WebP（quality=92, alpha_quality=100），res 下 mipmap 总大小 96KB（原 PNG 151KB）
+[PASS 11] 图标母版存在：brand/icon_v0.2.0/icon_1024.png（1024x1024 RGBA）
+[PASS 12] 透明原图存在：brand/icon_v0.2.0/emblem_raw.png（1536x1536 RGBA，Seedream 5.5 透明背景生成）
+[PASS 13] launcher activity = com.jkc.remote.simple.MainActivity
+[PASS 14] APK 内 classes.dex SHA-256 == build/r8c/classes.dex == build/classes.dex (d3b6577a...)
+[PASS 15] APK 内 server dex SHA-256 == build/r8s/classes.dex == client/assets/jkc_simple_server.dex (8507cb8b...，未改)
+[PASS 16] javac 编译通过 + R8 压缩通过
+[PASS 17] 验签通过：v2=true v3=true v1=false；证书与旧版相同
+[PASS 18] 源码/界面文案已更新为“简控 v0.2.0”
+[PASS 19] 扫描 ADB 设备功能保留（5555 端口 /24 并发扫描、点结果回填 IP+端口）
+[PASS 20] 侧边可拖动按键条与隐藏标签保留
+[PASS 21] 临时密钥逻辑保留（SelfAdb 本版未改）
+[PASS 22] 码率保持系统自动策略，无码率 UI/参数/协议改动（S_CONFIG 16B）
+[PASS 23] APK 内 16 个文件：manifest + resources.arsc + 10 个 mipmap webp + 2 个 xml + classes.dex + server dex
+[PASS 24] resource table 中 mipmap/ic_launcher 与 mipmap/ic_launcher_fg 均可解析
+[PASS 25] 临时密钥 3 轮独立进程 mock 自检重跑 PASS：3 个不同公钥指纹、sig_fail=3、pub_count=3、errors=[]
+[PASS 26] 图标不含应用内文字/水印/签名；应用内无新权限/新组件
+[NOTE] 未真机实测：华为桌面圆形/圆角遮罩下的图标显示、应用名显示、扫描/拖动/连接均需真机确认

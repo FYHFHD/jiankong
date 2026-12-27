@@ -1,0 +1,4 @@
+-keep class com.jkc.remote.simple.Server { public static void main(java.lang.String[]); }
+-dontwarn android.**
+-dontwarn java.**
+-dontwarn javax.**
