@@ -13,11 +13,11 @@
 
 ## 下载 / 产物
 
-- 安装包：本地构建产物 `简控-v0.4.3.apk`（GitHub Release 附件名 `JianKong-v0.4.3.apk`）
+- 安装包：**[GitHub Release v0.4.3 · JianKong-v0.4.3.apk](https://github.com/FYHFHD/jiankong/releases/download/v0.4.3/JianKong-v0.4.3.apk)**
 - 大小：**165,186 字节（约 161.3 KB）**
 - SHA-256：`9ff9b6607e4a3bbe32ccc5f8bde0c68bf32cf04d6de70ea203ac3562cabbc3cd`
 - v2/v3 签名校验通过；与 v0.2.0–v0.4.2 同签名，**可直接覆盖安装，不要卸载旧版、不要清应用数据**（卸载/清数据会删除已保存的密钥，需要重新授权/配对）
-- 历史版本：v0.4.2、v0.4.1、v0.4.0、v0.3.8、v0.3.7、v0.3.6、v0.2.0 已交付；GitHub Releases 仅到 v0.3.8
+- 历史版本：v0.4.3、v0.4.2、v0.4.1、v0.4.0、v0.3.8、v0.3.7、v0.3.6、v0.2.0 均已发布；完整版本记录见 [Releases](https://github.com/FYHFHD/jiankong/releases)
 
 ## 它能做什么
 
