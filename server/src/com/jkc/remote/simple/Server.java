@@ -52,7 +52,20 @@ public final class Server {
     private static final int MAGIC = 0x4A4B5331;
     private static final int MIC_MAGIC = 0x4A4B4341; // "JKCA"
 
+    /** 当前视频会话。触控通道收到客户端的「麦克风传音开关」命令后，通过它开启/关闭本会话的麦克风采集。 */
+    private static volatile Session currentSession;
+
     private Server() {}
+
+    /** TouchServer 收到 C_AUDIO_MIC 后调用；只切换麦克风采集，不影响画面/触控/音量同步。 */
+    static void setMicEnabledFromClient(boolean enabled) {
+        Session s = currentSession;
+        if (s == null) {
+            log("mic switch ignored: no active video session");
+            return;
+        }
+        s.setMicEnabled(enabled);
+    }
 
     public static void main(String[] args) {
         int port = DEFAULT_PORT;
@@ -82,12 +95,14 @@ public final class Server {
                 Socket s = ss.accept();
                 log("client connected " + s.getRemoteSocketAddress());
                 Session session = new Session(s);
+                currentSession = session;
                 try {
                     session.run();
                 } catch (Throwable t) {
                     log("session ended: " + t);
                 } finally {
                     session.closeQuietly();
+                    if (currentSession == session) currentSession = null;
                 }
                 log("session closed, waiting next client");
             }
@@ -364,8 +379,12 @@ public final class Server {
         final OutputStream out;
         byte[] txBuf = new byte[64 * 1024];
         final ArrayBlockingQueue<byte[]> audioQueue = new ArrayBlockingQueue<>(16);
+        final Object micLock = new Object();
         MicCapture micCapture;
-        volatile int micState; // 0=starting, 1=ready, -1=failed
+        volatile boolean micEnabled = false; // 开关默认关闭，由客户端 C_AUDIO_MIC 命令开启
+        volatile int micGeneration = 0;
+        volatile int micState = -2; // 0=starting, 1=ready, -1=failed, -2=disabled
+        volatile boolean micConfigDirty = true;
         volatile int micRate, micCh;
         volatile String micError = "";
         boolean audioConfigSent;
@@ -437,8 +456,8 @@ public final class Server {
             mirrorUsable = hasMirrorDisplayApi();
             applyDisplaySpec(getDisplaySpec());
             startDisplayWatcher();
-            micCapture = new MicCapture(this);
-            micCapture.start();
+            // v0.4.3：麦克风传音默认关闭，等客户端通过触控通道发来 C_AUDIO_MIC=1 再启动采集；
+            // 默认不采集从根上避免把目标机周围的人声传给控制端。
             while (alive) {
                 log("display " + displayW + "x" + displayH + " rotation=" + rotation + " layerStack=" + layerStack);
                 displayChangePending = false;
@@ -598,6 +617,49 @@ public final class Server {
             }
         }
 
+        /** v0.4.3：客户端麦克风传音开关。enabled=false 时立即停止采集/回环连接并清空音频队列。 */
+        void setMicEnabled(boolean enabled) {
+            synchronized (micLock) {
+                if (!alive) return;
+                if (micEnabled == enabled && (enabled ? micCapture != null : micCapture == null)) {
+                    return;
+                }
+                micEnabled = enabled;
+                final int gen = ++micGeneration;
+                micConfigDirty = true;
+                MicCapture old = micCapture;
+                micCapture = null;
+                if (old != null) old.stop();
+                audioQueue.clear();
+                micError = "";
+                micRate = 0;
+                micCh = 0;
+                if (!enabled) {
+                    micState = -2;
+                    log("mic switch: OFF (capture stopped)");
+                    return;
+                }
+                micState = 0;
+                MicCapture.Sink sink = new MicCapture.Sink() {
+                    @Override public void onMicReady(int rate, int channels) {
+                        if (!alive || gen != micGeneration || !micEnabled) return;
+                        Session.this.onMicReady(rate, channels);
+                    }
+                    @Override public void onMicFailed(String error) {
+                        if (!alive || gen != micGeneration || !micEnabled) return;
+                        Session.this.onMicFailed(error);
+                    }
+                    @Override public void offerAudio(byte[] data, int len) {
+                        if (!alive || gen != micGeneration || !micEnabled) return;
+                        Session.this.offerAudio(data, len);
+                    }
+                };
+                micCapture = new MicCapture(sink);
+                micCapture.start();
+                log("mic switch: ON (capturing microphone)");
+            }
+        }
+
         @Override public void onMicReady(int rate, int channels) {
             micRate = rate;
             micCh = channels;
@@ -618,6 +680,12 @@ public final class Server {
 
         /** 在 encodeLoop 单线程内发送音频，复用同一个 txBuf/out，避免与视频包并发写 socket。 */
         void pumpAudio() throws IOException {
+            if (micConfigDirty) {
+                micConfigDirty = false;
+                audioConfigSent = false;
+                audioConfigRate = -2;
+                audioConfigCh = -1;
+            }
             int st = micState;
             if (st == 1) {
                 if (!audioConfigSent || audioConfigRate != micRate || audioConfigCh != micCh) {
@@ -636,7 +704,7 @@ public final class Server {
                     if (chunk == null) break;
                     sendPacket(S_AUDIO, chunk, 0, chunk.length);
                 }
-            } else if (st == -1) {
+            } else if (st == -1 || st == -2) {
                 if (!audioConfigSent || audioConfigRate != 0) {
                     byte[] h = new byte[16];
                     putInt(h, 0, MIC_MAGIC);
@@ -772,7 +840,15 @@ public final class Server {
 
         void closeQuietly() {
             alive = false;
-            if (micCapture != null) micCapture.stop();
+            synchronized (micLock) {
+                micGeneration++;
+                micEnabled = false;
+                micState = -2;
+                if (micCapture != null) {
+                    micCapture.stop();
+                    micCapture = null;
+                }
+            }
             audioQueue.clear();
             try { socket.close(); } catch (Throwable ignored) {}
             cleanupEncoder();

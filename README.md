@@ -3,19 +3,21 @@
 > 安卓局域网 ADB 直连远程控制——目标机免装 App、控制端极简低占用、扫描即连。
 > GitHub 仓库：https://github.com/FYHFHD/jiankong
 
+> **v0.4.3** 新增「麦克风传音」开关：连接面板有 `麦克风传音：关/开` 开关（默认关），连接后侧边悬浮条有「传声关/传声开」按钮，可随时开关，不必断开重连；关闭时控制端跳过助手安装/启动、服务端停止 `MicCapture`/录音/回环并停掉目标机助手前台服务，不传任何环境声；开启时才采集并经现有视频连接传输。开关状态记在 SharedPreferences `mic_on`。
+
 > **v0.4.2** 修复 v0.4.1 声音无输出与打开不弹麦克风授权：控制端新增 `RECORD_AUDIO` 并在打开时申请系统授权弹窗；目标机 Android 9/10 的 ADB Shell 没有 `RECORD_AUDIO`，因此控制端通过 ADB 免 root 自动推送并 `pm install -r -g` 安装极小「简控麦克风助手」（`com.jkc.mic`，约 12KB，自动授予录音权限），由助手用系统原生 `AudioRecord(MIC)` 采集，经目标机内部回环 `127.0.0.1:5560` 交给服务端，音频仍复用现有视频 TCP 连接（`S_AUDIO_CONFIG(19)` / `S_AUDIO(20)`），**不新增局域网音频端口**；Android 11+ 目标机仍由服务端直接 `AudioRecord(MIC)` 采集。继续保留 v0.4.0 双向音量同步、v0.3.8 电视连接修复、v0.3.7 编码回退与 16:9 适配、v0.3.6 标准 ADB 签名。
 
-**当前版本：v0.4.2**（`versionCode 23`，`com.jkc.remote.simple`，minSdk 24 / targetSdk 28，权限 `INTERNET` + `RECORD_AUDIO`）
+**当前版本：v0.4.3**（`versionCode 24`，`com.jkc.remote.simple`，minSdk 24 / targetSdk 28，权限 `INTERNET` + `RECORD_AUDIO`）
 
 <img src="brand/icon_v0.2.0/icon_1024.png" width="180" alt="简控图标">
 
 ## 下载 / 产物
 
-- 安装包：本地构建产物 `简控-v0.4.2.apk`（GitHub Release 附件名 `JianKong-v0.4.2.apk`）
-- 大小：**156,923 字节（约 153.2 KB）**
-- SHA-256：`ade229c4a0ffe2f6477a5312fa103b2c7c3f29bfd527677c1b24d0c06d93f3b7`
-- v2/v3 签名校验通过；与 v0.2.0–v0.4.0 同签名，**可直接覆盖安装，不要卸载旧版、不要清应用数据**（卸载/清数据会删除已保存的密钥，需要重新授权/配对）
-- 历史版本：v0.4.0、v0.3.8、v0.3.7、v0.3.6、v0.2.0 已交付；GitHub Releases 仅到 v0.3.8
+- 安装包：本地构建产物 `简控-v0.4.3.apk`（GitHub Release 附件名 `JianKong-v0.4.3.apk`）
+- 大小：**165,186 字节（约 161.3 KB）**
+- SHA-256：`9ff9b6607e4a3bbe32ccc5f8bde0c68bf32cf04d6de70ea203ac3562cabbc3cd`
+- v2/v3 签名校验通过；与 v0.2.0–v0.4.2 同签名，**可直接覆盖安装，不要卸载旧版、不要清应用数据**（卸载/清数据会删除已保存的密钥，需要重新授权/配对）
+- 历史版本：v0.4.2、v0.4.1、v0.4.0、v0.3.8、v0.3.7、v0.3.6、v0.2.0 已交付；GitHub Releases 仅到 v0.3.8
 
 ## 它能做什么
 
@@ -24,7 +26,8 @@
     - 首次连接（或从 v0.3.4 及更早升级的第一次）目标机弹 USB 调试授权时，勾选“始终允许使用这台计算机进行调试”再点“确定”，adbd 把公钥写入 `/data/misc/adb/adb_keys`，之后每次连接都用 `AUTH_SIGNATURE` 直接通过；连接后通过 shell 把目标机 `adb_allowed_connection_time` 设为 `0`（永不过期，防御 Android 10 默认 7 天过期）。当前 ADB 连接存活时重复点“连接”直接复用，不再重新认证。
     - 如果目标机已在 v0.3.5 时允许过 v2 密钥，升级 v0.3.8 沿用同一密钥文件，**无需再弹授权**即可通过。
   - **Android 11+ 无线调试（随机端口）**：目标机「开发者选项 → 无线调试 → 使用配对码配对设备」弹窗里查看**配对端口**和**6 位配对码**，在「配对端口 / 配对码(6位)」填入后点「配对」；**配对成功后自动用系统 mDNS（NsdManager，`_adb-tls-connect._tcp`）找到该机的无线调试连接端口、回填并自动点连接**。配对密钥保存为 `jkc_tls_key.bin`（与 5555 密钥分开），配对一次即可复用。
-- **麦克风传声（v0.4.2，复用现有连接、不开独立端口）**：
+- **麦克风传声开关（v0.4.3，默认关；开启后复用现有连接、不开独立端口）**：
+  - 连接面板 `麦克风传音` 开关默认关闭；连接后侧边条「传声关/传声开」可随时切换。关闭时控制端不安装/启动助手，服务端不启动 `MicCapture`、停止录音/回环并清空队列，Android 9/10 助手会被 `am stopservice` 停掉；开启时才启动采集。
   - 服务端 `MicCapture.java` 用 `AudioRecord` 的 `AudioSource.MIC`（值 1）采集目标机麦克风/周围外放声音，依次尝试 48kHz 立体声、48kHz 单声道、44.1kHz 立体声、44.1kHz 单声道，最后用 `DEFAULT`（值 0）单声道兜底；全部 16-bit PCM。
   - 采集成功：日志 `mic capture started 48000Hz 2ch source=MIC`，在编码循环内先发 `S_AUDIO_CONFIG(19)`（16 字节：`[magic "JKCA"][sampleRate][channels][bits=16]`），随后把 20ms PCM 块用 `S_AUDIO(20)` 包**复用视频 TCP 连接**发出，不再监听 5558 端口。
   - 采集失败（例如目标机 Shell 没有 `RECORD_AUDIO` 权限、或设备无麦克风）：日志 `mic capture unavailable (RECORD_AUDIO denied or unsupported): …`，向控制端发 `S_AUDIO_CONFIG` 且 `sampleRate=0`；控制端日志提示 `目标机麦克风没传出声：系统未授予 RECORD_AUDIO 权限或设备不支持麦克风采集`，视频/触控/音量同步仍正常。
@@ -108,13 +111,13 @@ brand/           图标母版与生成脚本（icon_v0.2.0/）
 docs/            版本说明、Android 14/15 兼容性报告、QA 报告、自检报告
 ```
 
-## 自检结果（v0.4.2）
+## 自检结果（v0.4.3）
 
 - SPAKE2：BoringSSL 官方 oracle fuzz 向量 **512/512** 通过。
-- JVM 端到端自检 **50/50** 通过（v0.4.2 未改 ADB/配对/适配逻辑）。
-- 服务端/客户端 android-36 SDK 编译、R8 压缩通过；APK v2/v3 验签通过，证书 SHA-256 `6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9` 与 v0.2.0–v0.4.0 一致；APK 权限 `INTERNET` + `RECORD_AUDIO`。
-- APK：`aapt dump badging` versionCode=22 versionName=0.4.1，大小 165,186 字节，SHA-256 `fcce56fb863b3445cff1367ca0f5431bdb2e09a5a93c9b0b23dfba81e324aead`；`build/classes.dex` SHA-256 `a5f00b647af8a3cbb799462b2cec48060fdeab07a227f3ae7553c3c91d7b3524`；`client/assets/jkc_simple_server.dex` SHA-256 `1218e803fdfc3aa4d605681b1bf03c1614b035ac86912425cf5a9ebf67761903`。
-- **未真机实测**：当前环境没有 Android 真机/Android 9 电视/模拟器。麦克风采集、AudioTrack 播放、双向音量同步仅在代码与协议层核对；Android 11+ 目标机是否直接出声、Android 9/10 目标机是否被系统录音权限拒绝，均需用户真机确认。使用本项目带来的任何风险由使用者自行承担。
+- JVM 端到端自检 **50/50** 通过（v0.4.3 改动在 MainActivity 与 Server/TouchServer 开关逻辑，JVM 自检不含 MainActivity）。
+- 服务端/客户端/助手 android-36 SDK 编译、R8 压缩通过；APK v2/v3 验签通过，证书 SHA-256 `6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9` 与 v0.2.0–v0.4.2 一致；客户端权限 `INTERNET` + `RECORD_AUDIO`。
+- APK：versionCode=24 versionName=0.4.3，SHA-256 `9ff9b6607e4a3bbe32ccc5f8bde0c68bf32cf04d6de70ea203ac3562cabbc3cd`；`build/classes.dex` SHA-256 `be556e6fb935e1bdb8a2c95338a909d5d6be15889f34506ba6ab321770c0cb8c`；`client/assets/jkc_simple_server.dex` SHA-256 `1048b85dd5f57de974b2cc615245acec50810f301128b5d7646630e2e316518f`。
+- **未真机实测**：当前环境没有 Android 真机/Android 9 电视/模拟器；开关切换、服务端停止/恢复采集、助手 stopservice/重启、AudioTrack 重建需用户真机确认。使用本项目带来的任何风险由使用者自行承担。
 
 ## 安全与设计边界
 
@@ -127,4 +130,4 @@ docs/            版本说明、Android 14/15 兼容性报告、QA 报告、自�
 
 ## 许可证
 
-[MIT](LICENSE)。图标中 Android 机器人造型仅作示意，Android 为 Google LLC 的商标；本项目与 Google 无关。更详细说明见 [docs/release_v0.4.2.md](docs/release_v0.4.2.md)、[docs/release_v0.4.0.md](docs/release_v0.4.0.md)、[docs/release_v0.3.8.md](docs/release_v0.3.8.md)、[docs/release_v0.3.7.md](docs/release_v0.3.7.md)、[docs/release_v0.3.6.md](docs/release_v0.3.6.md)、[docs/release_v0.3.5.md](docs/release_v0.3.5.md)、[docs/release_v0.3.4.md](docs/release_v0.3.4.md)、[docs/release_v0.3.3.md](docs/release_v0.3.3.md)、[docs/release_v0.3.2.md](docs/release_v0.3.2.md)、[docs/release_v0.3.1.md](docs/release_v0.3.1.md) 与 [docs/android14_15_compatibility_v0.3.0.md](docs/android14_15_compatibility_v0.3.0.md)。
+[MIT](LICENSE)。图标中 Android 机器人造型仅作示意，Android 为 Google LLC 的商标；本项目与 Google 无关。更详细说明见 [docs/release_v0.4.3.md](docs/release_v0.4.3.md)、[docs/release_v0.4.0.md](docs/release_v0.4.0.md)、[docs/release_v0.3.8.md](docs/release_v0.3.8.md)、[docs/release_v0.3.7.md](docs/release_v0.3.7.md)、[docs/release_v0.3.6.md](docs/release_v0.3.6.md)、[docs/release_v0.3.5.md](docs/release_v0.3.5.md)、[docs/release_v0.3.4.md](docs/release_v0.3.4.md)、[docs/release_v0.3.3.md](docs/release_v0.3.3.md)、[docs/release_v0.3.2.md](docs/release_v0.3.2.md)、[docs/release_v0.3.1.md](docs/release_v0.3.1.md) 与 [docs/android14_15_compatibility_v0.3.0.md](docs/android14_15_compatibility_v0.3.0.md)。

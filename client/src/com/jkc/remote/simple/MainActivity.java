@@ -38,10 +38,13 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.BufferedReader;
 import java.io.DataInputStream;
@@ -97,6 +100,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final byte C_TOUCH = 2;
     private static final byte C_KEY = 3;
     private static final byte C_VOLUME = 4;
+    private static final byte C_AUDIO_MIC = 5;
     private static final int MAX_PACKET = 16 * 1024 * 1024;
     private static final int TOUCH_QUEUE_MAX = 48;
     private static final String REMOTE_DEX = "/data/local/tmp/jkc_simple_server.dex";
@@ -122,6 +126,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private Button scanBtn;
     private TextView scanStatus;
     private LinearLayout scanResults;
+    private Switch micSwitch;
+    private TextView micNavBtn;
+    private volatile boolean micEnabled = false;
+    private volatile int activeTargetSdk = -1;
     private TextView statusText;
     private TextView logPopup;
     private FrameLayout.LayoutParams navLp, navShowLp;
@@ -191,7 +199,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         applyImmersiveFullscreen();
+        // v0.4.3：麦克风传音开关默认关闭（避免把目标机周围的人声传过来），记住上次选择。
+        micEnabled = getSharedPreferences(UI_PREFS, MODE_PRIVATE).getBoolean("mic_on", false);
         buildUi();
+        updateMicUi();
         audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
         try { if (audioManager != null) lastLocalVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC); } catch (Throwable ignored) {}
         // 上次连过的 IP/端口直接回填，下次不用重新输入。
@@ -202,7 +213,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (lastIp.length() > 0) ipEdit.setText(lastIp);
         if (lastPort.length() > 0) portEdit.setText(lastPort);
         if (lastPairPort.length() > 0) pairPortEdit.setText(lastPairPort);
-        logEvent("简控 v0.4.2 启动：控制端 Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
+        logEvent("简控 v0.4.3 启动：控制端 Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
         File legacyPlainKey = new File(getFilesDir(), LEGACY_PLAIN_KEY_FILE);
         if (legacyPlainKey.exists() && legacyPlainKey.delete()) {
             logEvent("已清理旧版 5555 密钥文件（v2 起统一用标准 ADB 签名）");
@@ -303,7 +314,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         statusText = new TextView(this);
         statusText.setTextColor(Color.WHITE);
         statusText.setTextSize(13);
-        statusText.setText("简控 v0.4.1：连接 + 显示 + 触控 + 麦克风传声 + 双向音量同步\n"
+        statusText.setText("简控 v0.4.3：连接 + 显示 + 触控 + 麦克风传声开关 + 双向音量同步\n"
                 + "Android 11+ 无线调试：填配对端口+6位配对码点“配对”（只需一次）；连接端口会自动发现/回填，也可点“扫描 ADB 设备”\n"
                 + "长按此处看日志（约3秒）；传统 5555 首次勾选“一律允许/始终允许”并点“允许”后免重复授权");
         statusText.setLongClickable(true);
@@ -397,6 +408,30 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         scanRow.addView(scanStatus, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         panel.addView(scanRow);
 
+        // v0.4.3：麦克风传音开关（默认关；开启后目标机会用麦克风采集周围声音，包括说话声）。
+        LinearLayout micRow = new LinearLayout(this);
+        micRow.setOrientation(LinearLayout.HORIZONTAL);
+        micRow.setPadding(0, dp(4), 0, 0);
+        micRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView micLabel = new TextView(this);
+        micLabel.setText("麦克风传音（开=会传目标机周围声音/说话声；关=不采集）");
+        micLabel.setTextColor(0xFFFFD8A0);
+        micLabel.setTextSize(12);
+        micRow.addView(micLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        micSwitch = new Switch(this);
+        micSwitch.setTextOff("关");
+        micSwitch.setTextOn("开");
+        micSwitch.setTextColor(Color.WHITE);
+        micSwitch.setChecked(micEnabled);
+        micSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                setMicEnabled(isChecked, true);
+            }
+        });
+        micRow.addView(micSwitch, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        panel.addView(micRow);
+
         scanResults = new LinearLayout(this);
         scanResults.setOrientation(LinearLayout.VERTICAL);
         panel.addView(scanResults);
@@ -433,6 +468,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         TextView recentKey = makeNavButton("多任务");
         bindNavKey(recentKey, KeyEvent.KEYCODE_APP_SWITCH);
         navBar.addView(recentKey, new LinearLayout.LayoutParams(dp(56), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        micNavBtn = makeNavButton("传声关");
+        micNavBtn.setTextSize(13);
+        micNavBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setMicEnabled(!micEnabled, true); }
+        });
+        navBar.addView(micNavBtn, new LinearLayout.LayoutParams(dp(56), ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView hideKey = makeNavButton("隐藏");
         hideKey.setOnClickListener(new View.OnClickListener() {
@@ -1112,6 +1154,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             } catch (Throwable ignored) {}
 
             int targetSdk = queryTargetSdk(a);
+            activeTargetSdk = targetSdk;
 
             File dex = extractAsset(ASSET_DEX);
             a.push(dex, REMOTE_DEX, 30000L);
@@ -1123,7 +1166,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             SelfAdb.Stream sh = a.shellStream(cmd, 10000L);
             serverLogStream = sh;
             startServerLogThread(sh);
-            prepareTargetMicHelper(a, targetSdk);
+            if (micEnabled) {
+                prepareTargetMicHelper(a, targetSdk);
+            } else {
+                logEvent("麦克风传音开关：关（跳过目标机麦克风助手安装/启动，不采集环境声）");
+            }
 
             Socket vs = null;
             Throwable last = null;
@@ -1565,7 +1612,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private void configureRemoteAudio(int magic, int rate, int ch, int bits) {
         if (magic != AUDIO_MAGIC || rate <= 0 || ch < 1 || ch > 2 || bits != 16) {
             releaseAudioTrack();
-            logEvent("目标机麦克风没传出声：系统未授予 RECORD_AUDIO 权限或设备不支持麦克风采集");
+            if (magic == AUDIO_MAGIC && rate <= 0 && !micEnabled) {
+                logEvent("麦克风传音开关：关（目标机未采集/未播放声音）");
+            } else {
+                logEvent("目标机麦克风暂时没出声：若刚开启请等助手连接；否则检查 RECORD_AUDIO 权限或目标机麦克风");
+            }
             return;
         }
         if (audioTrack != null && rate == audioRate && ch == audioChannels) return;
@@ -1638,6 +1689,101 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
+    // ---------------- 麦克风传音开关（v0.4.3） ----------------
+
+    /** UI 开关/侧边按钮统一入口；on=是否开启目标机麦克风采集与远程播放。 */
+    private void setMicEnabled(boolean on, boolean userAction) {
+        if (micEnabled == on) {
+            updateMicUi();
+            return;
+        }
+        micEnabled = on;
+        try {
+            getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit().putBoolean("mic_on", on).apply();
+        } catch (Throwable ignored) {}
+        updateMicUi();
+        logEvent(on ? "麦克风传音开关：开（目标机会采集周围声音，包括你说话的声音）"
+                : "麦克风传音开关：关（停止采集和播放目标机麦克风声音）");
+        if (userAction && !destroyed) {
+            try {
+                Toast.makeText(this, on ? "麦克风传音已开启（会包含环境说话声）" : "麦克风传音已关闭",
+                        Toast.LENGTH_SHORT).show();
+            } catch (Throwable ignored) {}
+        }
+        if (!connected) return;
+        if (!on) {
+            // 先本地停播，再通知目标机停止采集；不重建视频/触控。
+            releaseAudioTrack();
+            sendMicSwitchToRemote(false);
+            stopTargetMicHelperAsync();
+            return;
+        }
+        // 开启：Android 9/10 需要确保目标机麦克风助手已安装并启动，再通知服务端开始采集；
+        // Android 11+ 只需通知服务端直接 AudioRecord(MIC)。
+        final SelfAdb a = adb;
+        final int sdk = activeTargetSdk;
+        final String host = activeAdbHost;
+        releaseAudioTrack();
+        logEvent("正在开启麦克风传音，等待目标机声音…");
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                if (host.length() == 0 || !connected || !micEnabled) return;
+                if (sdk < 30 && a != null) {
+                    prepareTargetMicHelper(a, sdk);
+                }
+                if (connected && micEnabled) {
+                    sendMicSwitchToRemote(true);
+                } else if (!micEnabled) {
+                    stopTargetMicHelperAsync();
+                }
+            }
+        }, "jkc-mic-toggle-on");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void updateMicUi() {
+        final boolean on = micEnabled;
+        Runnable r = new Runnable() {
+            @Override public void run() {
+                if (micSwitch != null && micSwitch.isChecked() != on) micSwitch.setChecked(on);
+                if (micNavBtn != null) {
+                    micNavBtn.setText(on ? "传声开" : "传声关");
+                    micNavBtn.setBackgroundColor(on ? 0x55338844 : 0x22000000);
+                }
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) r.run(); else ui.post(r);
+    }
+
+    private byte[] buildMicSwitchPacket(boolean on) {
+        byte[] pkt = new byte[9];
+        pkt[0] = C_AUDIO_MIC;
+        putIntBE(pkt, 1, 4);
+        putIntBE(pkt, 5, on ? 1 : 0);
+        return pkt;
+    }
+
+    private void sendMicSwitchToRemote(boolean on) {
+        if (!connected) return;
+        enqueueTouch(buildMicSwitchPacket(on));
+    }
+
+    private void stopTargetMicHelperAsync() {
+        final SelfAdb a = adb;
+        final int sdk = activeTargetSdk;
+        if (a == null || sdk >= 30) return;
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    a.shell("am stopservice -n " + MIC_HELPER_PKG + "/.MicService 2>/dev/null", 3000L);
+                } catch (Throwable ignored) {}
+            }
+        }, "jkc-mic-helper-stop");
+        t.setDaemon(true);
+        t.start();
+    }
+
     // ---------------- 触控/按键：独立 TCP 5557 ----------------
 
     private void startTouchLoop(final String host) {
@@ -1660,6 +1806,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 o = ts.getOutputStream();
                 touchSocket = ts;
                 Log.i(TAG, "touch socket connected " + host + ":" + TOUCH_PORT);
+                // v0.4.3：触控通道连上后立即把当前「麦克风传音」开关状态同步给服务端（服务端默认关）。
+                try { o.write(buildMicSwitchPacket(micEnabled)); } catch (Throwable ignored) {}
                 while (connected && !destroyed) {
                     byte[] pkt;
                     try {
@@ -1755,6 +1903,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private void closeConnection() {
         connected = false;
+        activeTargetSdk = -1;
         videoW = 0;
         videoH = 0;
         touchW = 0;

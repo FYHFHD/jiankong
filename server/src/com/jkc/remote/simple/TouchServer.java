@@ -22,12 +22,14 @@ import java.nio.ByteBuffer;
  *   触控 type=2: [4B action][4B count][count * (4B id, 4B x, 4B y)]
  *   按键 type=3: [4B action][4B keyCode]
  *   音量 type=4: [4B level][4B max]（客户端按本地音量比例发送，服务端按目标机最大音量等比换算后写 STREAM_MUSIC）
+ *   麦克风传音开关 type=5: [4B enabled]（1=开启目标机麦克风采集，0=关闭；不重启视频/触控）
  */
 public final class TouchServer {
     public static final int DEFAULT_PORT = 5557;
     private static final byte C_TOUCH = 2;
     private static final byte C_KEY = 3;
     private static final byte C_VOLUME = 4;
+    private static final byte C_AUDIO_MIC = 5;
 
     private TouchServer() {}
 
@@ -170,6 +172,12 @@ public final class TouchServer {
                 bb.limit(len);
                 if (type == C_KEY && len >= 8) {
                     injector.key(bb.getInt(), bb.getInt());
+                    continue;
+                }
+                if (type == C_AUDIO_MIC && len >= 4) {
+                    boolean en = bb.getInt() != 0;
+                    log("mic switch from client: " + (en ? "ON" : "OFF"));
+                    Server.setMicEnabledFromClient(en);
                     continue;
                 }
                 if (type == C_VOLUME && len >= 8) {

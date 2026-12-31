@@ -1,0 +1,46 @@
+简控 v0.4.3 静态核对报告
+========================
+日期：2026-12-31
+
+1) 客户端 UI 开关
+- MainActivity 字段：private volatile boolean micEnabled = false; private volatile int activeTargetSdk = -1;
+- onCreate 在 buildUi() 前读取 SharedPreferences(UI_PREFS).getBoolean("mic_on", false) → 默认关；
+- buildUi 连接面板新增 micRow：TextView 提示「麦克风传音（开=会传目标机周围声音/说话声；关=不采集）」+ Switch（textOff=关/textOn=开/setChecked(micEnabled)/OnCheckedChangeListener → setMicEnabled(isChecked,true)）；
+- 连接后侧边 navBar 新增 micNavBtn（初值「传声关」），点击 setMicEnabled(!micEnabled,true)，updateMicUi() 改文案「传声开/传声关」与背景色（开=0x55338844 绿、关=0x22000000）；
+- setMicEnabled 持久化 mic_on，写日志，Toast 提示；未连接直接返回；已连接：
+  - 关：releaseAudioTrack() → sendMicSwitchToRemote(false) → stopTargetMicHelperAsync()（Android<30 发 am stopservice -n com.jkc.mic/.MicService）；
+  - 开：releaseAudioTrack() → 后台线程（Android<30 先 prepareTargetMicHelper(a,sdk)；连接仍 on 且 micEnabled 才 sendMicSwitchToRemote(true)，否则 stopTargetMicHelperAsync()）。
+- 触控通道：新建 touch ack 后立即 o.write(buildMicSwitchPacket(micEnabled))，保证连上就同步开关状态；
+- buildMicSwitchPacket：9 字节 [type=5][len=4][int enabled]（大端）；C_AUDIO_MIC=5。
+
+2) 服务端开关逻辑
+- Server 常量不变：S_AUDIO_CONFIG=19、S_AUDIO=20、C_VOLUME=4；新增 currentSession volatile 与 static setMicEnabledFromClient(boolean)。
+- serve()：new Session 后 currentSession=session；finally closeQuietly() 后 currentSession=null（仅当仍是本 session）。
+- Session：
+  - 新字段：final Object micLock; MicCapture micCapture; volatile boolean micEnabled=false; volatile int micGeneration=0; volatile int micState=-2; volatile boolean micConfigDirty=true; volatile micRate/micCh;
+  - run() 已删除自动 `micCapture = new MicCapture(this); micCapture.start();`，默认不采集；
+  - setMicEnabled(enabled)：synchronized(micLock)；相同状态且有/无 capture 直接返回；递增 micGeneration，micConfigDirty=true；停止旧 MicCapture 并置空；清空 audioQueue/micRate/micCh/micError；
+    - off → micState=-2，log「mic switch: OFF (capture stopped)」；
+    - on → micState=0，构造匿名 MicCapture.Sink 包装（回调检查 alive/gen/micEnabled 后转发 Session.onMicReady/onMicFailed/offerAudio），new MicCapture(sink).start()，log「mic switch: ON (capturing microphone)」；
+  - pumpAudio()：开头若 micConfigDirty 则清标志并重置 audioConfigSent=false/audioConfigRate=-2/audioConfigCh=-1；st==1 发有效 S_AUDIO_CONFIG+最多4个 S_AUDIO 块；st==-1||st==-2 发 S_AUDIO_CONFIG(rate=0,ch=0,bits=16)（仅当未发或上次 rate!=0）；
+  - closeQuietly()：alive=false；synchronized(micLock) micGeneration++、micEnabled=false、micState=-2、stop+置空 micCapture；清队列；
+- TouchServer：
+  - 新增 C_AUDIO_MIC=5；
+  - handle 循环在 C_VOLUME 前增加：type==C_AUDIO_MIC && len>=4 → bb.getInt()!=0 → log「mic switch from client: ON/OFF」→ Server.setMicEnabledFromClient(en)；不触发输入注入；无独立端口、无 5558、音频仍走 S_AUDIO 包。
+
+3) 开关关闭时是否还会传声
+- 连接前关：MainActivity.doConnect 中仅 `if (micEnabled) prepareTargetMicHelper(a,targetSdk); else logEvent("麦克风传音开关：关...")`；服务端 Session 默认 micEnabled=false/micCapture=null，不监听 5560、不启动 AudioRecord/助手；
+- 连接后关：客户端 releaseAudioTrack() 停播放，C_AUDIO_MIC=0 使服务端 setMicEnabled(false) 停止 MicCapture（关闭 5560 回环/停止 AudioRecord）并清 audioQueue；Android<30 停助手服务；之后 pumpAudio 发 rate=0，客户端 configureRemoteAudio 收到 rate<=0 且 !micEnabled 时日志「麦克风传音开关：关（目标机未采集/未播放声音）」并 releaseAudioTrack；
+- 旧采集线程回调由 micGeneration 包装丢弃，不会在关后重新写入 PCM。
+
+4) 开关开启时重建播放器
+- setMicEnabled(true) 置 micConfigDirty=true；pumpAudio 清 audioConfigSent/audioConfigRate=-2；micState 先 0 不发配置，等 MicCapture 回调 onMicReady → micState=1 → 发 S_AUDIO_CONFIG(rate,ch,16) + S_AUDIO；客户端 configureRemoteAudio 重建 AudioTrack（audioRate 已在 releaseAudioTrack 清 0），因此「关→开」可恢复声音。
+
+5) 构建与测试
+- 服务端/客户端/助手 android-36 编译、R8、aapt、zipalign、apksigner 全部通过；APK v2/v3 验证通过；
+- 客户端 APK：versionCode 24 / versionName 0.4.3，package com.jkc.remote.simple，minSdk 24 / targetSdk 28，权限 INTERNET + RECORD_AUDIO；assets 仍含 jkc_mic_helper.apk 与 jkc_simple_server.dex；
+- 服务端 dex 字符串：mic switch from client / mic switch ignored: no active video session / mic switch: OFF (capture stopped) / mic switch: ON (capturing microphone)；
+- 客户端 dex 字符串：mic_on；
+- JVM 自检 50/50、SPAKE2 512/512 通过（v0.4.3 改动在 MainActivity 与 Server/TouchServer，JVM 自检不含 MainActivity）；
+- APK：9ff9b6607e4a3bbe32ccc5f8bde0c68bf32cf04d6de70ea203ac3562cabbc3cd；build/classes.dex：be556e6fb935e1bdb8a2c95338a909d5d6be15889f34506ba6ab321770c0cb8c；client/assets/jkc_simple_server.dex：1048b85dd5f57de974b2cc615245acec50810f301128b5d7646630e2e316518f；build/jkc_mic_helper.apk：8e62e816dac102ce54cd82d1ab3ea489475d6a9211e9ae66385ef58430ca7fdc；
+- 未真机实测：开关 UI 点击、触控通道命令到达、服务端停止/恢复采集、助手 stopservice/重启、AudioTrack 重建待用户真机确认。
