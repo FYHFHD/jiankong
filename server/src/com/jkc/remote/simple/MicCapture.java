@@ -2,13 +2,24 @@ package com.jkc.remote.simple;
 
 import android.media.AudioFormat;
 import android.media.AudioRecord;
+import android.os.Build;
+
+import java.io.DataInputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
 
 /**
- * 麦克风采集（v0.4.1）：
- * 不再开独立音频端口、不再用 REMOTE_SUBMIX，而是用系统原生 AudioRecord 麦克风接口（MIC / DEFAULT）
- * 采集目标机周围/扬声器外放声音，由 Server 在现有视频 TCP 连接上以 S_AUDIO 包发送给控制端播放。
+ * 麦克风采集（v0.4.2）：
+ * - Android 11+（SDK >= 30）：ADB Shell 自带 RECORD_AUDIO，直接用系统原生 AudioRecord(MIC) 采集。
+ * - Android 9/10（SDK <= 29）：AOSP Shell 没有 RECORD_AUDIO，直接采集必被拒。
+ *   控制端会通过 ADB 自动安装并授权「简控麦克风助手」APK（com.jkc.mic），由它用原生 AudioRecord(MIC) 采集，
+ *   经本机回环 127.0.0.1:5560 把 PCM 交给这里；本类收到后仍复用现有视频 TCP 连接（S_AUDIO 包）发给控制端。
+ *   127.0.0.1:5560 只在本机回环监听，不对外网/局域网开放，也不是独立音频传音端口。
  *
- * 采集失败（典型：Android 9/10 的 Shell 进程没有 RECORD_AUDIO 权限）只回调 onMicFailed，不影响视频/触控/音量同步。
+ * 采集失败只回调 onMicFailed，不影响视频/触控/音量同步。
  */
 final class MicCapture implements Runnable {
     interface Sink {
@@ -19,10 +30,14 @@ final class MicCapture implements Runnable {
 
     private static final int SRC_MIC = 1;      // MediaRecorder.AudioSource.MIC
     private static final int SRC_DEFAULT = 0;  // MediaRecorder.AudioSource.DEFAULT（部分设备兜底）
+    private static final int HELPER_PORT = 5560;
+    private static final int MIC_MAGIC = 0x4A4B4341; // "JKCA"
 
     private final Sink sink;
     private volatile boolean running = true;
     private volatile AudioRecord record;
+    private volatile ServerSocket helperServer;
+    private volatile Socket helperSocket;
     private Thread thread;
 
     MicCapture(Sink sink) {
@@ -37,6 +52,14 @@ final class MicCapture implements Runnable {
 
     void stop() {
         running = false;
+        ServerSocket ss = helperServer;
+        if (ss != null) {
+            try { ss.close(); } catch (Throwable ignored) {}
+        }
+        Socket hs = helperSocket;
+        if (hs != null) {
+            try { hs.close(); } catch (Throwable ignored) {}
+        }
         AudioRecord r = record;
         if (r != null) {
             try { r.stop(); } catch (Throwable ignored) {}
@@ -46,6 +69,78 @@ final class MicCapture implements Runnable {
     }
 
     @Override public void run() {
+        if (Build.VERSION.SDK_INT < 30) {
+            runHelperBridge();
+        } else {
+            runDirect();
+        }
+    }
+
+    /** Android 9/10：从本机回环接「简控麦克风助手」的 PCM 流。 */
+    private void runHelperBridge() {
+        ServerSocket ss = null;
+        Socket sock = null;
+        try {
+            ss = new ServerSocket();
+            ss.setReuseAddress(true);
+            ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), HELPER_PORT));
+            helperServer = ss;
+            ss.setSoTimeout(20000);
+            log("mic helper bridge listening on 127.0.0.1:" + HELPER_PORT + " sdk=" + Build.VERSION.SDK_INT);
+            try {
+                sock = ss.accept();
+            } catch (SocketTimeoutException te) {
+                if (running) {
+                    log("mic helper not connected within 20s (is com.jkc.mic installed & granted?)");
+                    sink.onMicFailed("mic helper not connected");
+                }
+                return;
+            }
+            helperSocket = sock;
+            sock.setTcpNoDelay(true);
+            DataInputStream in = new DataInputStream(sock.getInputStream());
+            int magic = in.readInt();
+            int rate = in.readInt();
+            int channels = in.readInt();
+            int bits = in.readInt();
+            if (magic != MIC_MAGIC) {
+                log("mic helper bad magic 0x" + Integer.toHexString(magic));
+                if (running) sink.onMicFailed("mic helper bad header");
+                return;
+            }
+            if (rate <= 0 || channels <= 0 || channels > 2 || bits != 16) {
+                log("mic helper audio unavailable (rate=" + rate + " ch=" + channels + " bits=" + bits
+                        + "; RECORD_AUDIO denied or mic missing?)");
+                if (running) sink.onMicFailed("helper mic unavailable");
+                return;
+            }
+            log("mic helper stream started " + rate + "Hz " + channels + "ch source=MIC");
+            sink.onMicReady(rate, channels);
+            byte[] buf = new byte[Math.max(1024, (rate / 50) * channels * 2)];
+            int n;
+            while (running && (n = in.read(buf)) > 0) {
+                sink.offerAudio(buf, n);
+            }
+            if (running) {
+                log("mic helper stream ended");
+                sink.onMicFailed("helper stream ended");
+            }
+        } catch (Throwable t) {
+            if (running) {
+                String err = describe(t);
+                log("mic helper bridge failed: " + err);
+                sink.onMicFailed(err);
+            }
+        } finally {
+            if (helperSocket == sock) helperSocket = null;
+            if (sock != null) try { sock.close(); } catch (Throwable ignored) {}
+            if (helperServer == ss) helperServer = null;
+            if (ss != null) try { ss.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Android 11+：Shell 有 RECORD_AUDIO，直接原生 AudioRecord(MIC) 采集。 */
+    private void runDirect() {
         AudioRecord rec = null;
         int rate = 0, channels = 0, source = 0;
         Throwable lastErr = null;

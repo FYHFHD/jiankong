@@ -1,0 +1,62 @@
+简控 v0.4.2 静态核对报告
+========================
+日期：2026-12-31
+
+1) 控制端打开弹麦克风授权
+- client/AndroidManifest.xml：versionCode=23 / versionName=0.4.2；权限 INTERNET + RECORD_AUDIO。
+- MainActivity.onCreate() 在 setContentView(root)/applyImmersiveFullscreen() 后调用 requestMicPermissionIfNeeded()；
+  - Build.VERSION.SDK_INT >= 23 且 checkSelfPermission(RECORD_AUDIO) != GRANTED 时 requestPermissions(new String[]{RECORD_AUDIO}, REQ_RECORD_AUDIO=1001)；
+  - 已授权记录日志「本机麦克风权限：已允许」，发起申请记录「正在申请本机麦克风权限（声音授权弹窗）...」；
+  - onRequestPermissionsResult 记录「本机麦克风权限：已允许/未允许（可到系统设置给简控开麦克风权限）」。
+- 权限申请不阻塞连接流程，拒绝后画面/触控/音量同步仍可用。
+
+2) 目标机麦克风助手 APK（helper/）
+- helper/AndroidManifest.xml：
+  - package com.jkc.mic，versionCode=1/versionName=1.0，minSdk 24 / targetSdk 28；
+  - 权限 RECORD_AUDIO、INTERNET、FOREGROUND_SERVICE；uses-feature microphone required=false；
+  - application debuggable=true，service .MicService exported=true foregroundServiceType=microphone。
+- helper/src/com/jkc/mic/MicService.java：
+  - onCreate 构建 NotificationChannel(jkc_mic, IMPORTANCE_LOW) + Notification.Builder + startForeground(1001, ...)（API 26 判断，兼容 Android 9/10）；
+  - onStartCommand 读 port 默认 5560，stopWorker 后新线程 work(port)；
+  - work 重试连接 127.0.0.1:port 最多 200×100ms=20s；
+  - 候选 AudioRecord(MIC)：48000/2 → 48000/1 → 44100/2 → 44100/1，16-bit PCM，AudioRecord.getMinBufferSize 校验、state/recordingState 校验；
+  - 先发 16B 头：big-endian [0x4A4B4341 "JKCA"][rate][ch][16]；失败发 rate=0/ch=0/16；
+  - 成功循环 rec.read(buf,0,buf.length) → socket out.write(buf,0,n)；
+  - finally 停/释放 AudioRecord、关 socket、stopSelf()；onDestroy 清理。
+- 构建产物 build/jkc_mic_helper.apk：仅 AndroidManifest.xml + classes.dex（6,888B dex），总计 12,432 字节；apksigner verify 输出 v2/v3 true；aapt dump badging 确认包名/权限/targetSdk 28。
+
+3) 服务端 MicCapture 回环桥接（Android 9/10）+ Android 11+ 直采
+- MicCapture.run()：Build.VERSION.SDK_INT < 30 → runHelperBridge()；否则 runDirect()（原 v0.4.1 MIC/DEFAULT 候选与读循环保留）。
+- runHelperBridge()：
+  - new ServerSocket() + setReuseAddress(true) + bind(127.0.0.1:5560)（仅回环，不监听 0.0.0.0）；setSoTimeout(20000)；
+  - log「mic helper bridge listening on 127.0.0.1:5560 sdk=…」；
+  - accept 超时 → log「mic helper not connected within 20s (is com.jkc.mic installed & granted?)」+ onMicFailed；
+  - 读 DataInputStream 4 个 big-endian int：magic/rate/channels/bits；
+  - magic != 0x4A4B4341 → fail「mic helper bad magic 0x…」；
+  - rate<=0 || channels<=0 || channels>2 || bits!=16 → log「mic helper audio unavailable (rate=… ch=… bits=…; RECORD_AUDIO denied or mic missing?)」+ onMicFailed；
+  - 有效 → log「mic helper stream started <rate>Hz <ch>ch source=MIC」+ sink.onMicReady(rate,ch)；
+  - 循环 in.read(buf) > 0 → sink.offerAudio(buf,n)；EOF/异常且 running → onMicFailed；finally 关 socket/ServerSocket 并清引用；
+  - stop() 关闭 helperServer、helperSocket、停止 AudioRecord、interrupt 线程。
+- Server.Session / pumpAudio / S_AUDIO_CONFIG=19 / S_AUDIO=20 未改：音频仍经视频 TCP 连接单线程发送；无独立音频端口 / 无 5558 / 无 REMOTE_SUBMIX。
+- doc 与服务端 dex strings 确认含 127.0.0.1、5560、mic helper 日志。
+
+4) 控制端 ADB 自动安装/启动助手
+- 常量：REMOTE_MIC_HELPER=/data/local/tmp/jkc_mic_helper.apk，ASSET_MIC_HELPER=jkc_mic_helper.apk，MIC_HELPER_PKG=com.jkc.mic。
+- doConnect：pkill 旧服务后 queryTargetSdk(a)（getprop ro.build.version.sdk）；启动服务端 shellStream 后调用 prepareTargetMicHelper(a,targetSdk)：
+  - targetSdk >= 30：日志「ADB Shell 自带录音权限，直接麦克风采集」，不装助手；
+  - 否则：pm path com.jkc.mic 判断是否已装；未装 → extractAsset 从 assets 解出助手 → a.push 到 /data/local/tmp → a.shell("pm install -r -g /data/local/tmp/jkc_mic_helper.apk 2>&1", 30000ms) 并 log；
+    已装 → a.shell("pm grant com.jkc.mic android.permission.RECORD_AUDIO 2>/dev/null") 并 log；
+  - a.shell("am start-foreground-service -n com.jkc.mic/.MicService --es host 127.0.0.1 --ei port 5560 2>&1 || am startservice -n …", 5000ms) 并 log；
+  - 任何异常只写日志「目标机麦克风助手准备失败（不影响画面/触控）: …」，不中断视频连接。
+- 客户端 APK 内 assets 含 jkc_mic_helper.apk(12,432B) + jkc_simple_server.dex(29,292B)。
+
+5) 构建与测试
+- workspace SDK 编译：javac / R8 server / D8 helper / javac client / R8 client / aapt / zipalign / apksigner 全部通过。
+- 客户端 APK versionCode=23 versionName=0.4.2，包名 com.jkc.remote.simple，minSdk 24 targetSdk 28，权限 INTERNET + RECORD_AUDIO。
+- 客户端 APK 165,186 字节 SHA-256 fcce56fb863b3445cff1367ca0f5431bdb2e09a5a93c9b0b23dfba81e324aead。
+- build/classes.dex 105,012B SHA-256 a5f00b647af8a3cbb799462b2cec48060fdeab07a227f3ae7553c3c91d7b3524。
+- client/assets/jkc_simple_server.dex 29,292B SHA-256 1218e803fdfc3aa4d605681b1bf03c1614b035ac86912425cf5a9ebf67761903。
+- build/jkc_mic_helper.apk 12,432B SHA-256 8e62e816dac102ce54cd82d1ab3ea489475d6a9211e9ae66385ef58430ca7fdc。
+- 签名证书 SHA-256 6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9（同 v0.2.0–v0.4.1，可覆盖安装）。
+- JVM 自检 50/50 通过；SPAKE2 oracle 向量 512/512 通过。
+- 未真机实测：环境无 Android 真机/海信电视/华为 Android 10 手机；pm install/am start-foreground-service/AudioRecord/AudioTrack 真机链路待用户实测。

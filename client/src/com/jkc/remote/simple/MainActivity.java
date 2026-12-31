@@ -1,9 +1,11 @@
 package com.jkc.remote.simple;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.media.AudioAttributes;
@@ -99,6 +101,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final int TOUCH_QUEUE_MAX = 48;
     private static final String REMOTE_DEX = "/data/local/tmp/jkc_simple_server.dex";
     private static final String ASSET_DEX = "jkc_simple_server.dex";
+    private static final String REMOTE_MIC_HELPER = "/data/local/tmp/jkc_mic_helper.apk";
+    private static final String ASSET_MIC_HELPER = "jkc_mic_helper.apk";
+    private static final String MIC_HELPER_PKG = "com.jkc.mic";
+    private static final int REQ_RECORD_AUDIO = 1001;
     private static final String UI_PREFS = "jkc_simple_ui";
     private static final String TLS_KEY_FILE = "jkc_tls_key.bin";
     private static final String PLAIN_KEY_FILE = "jkc_adb_key_v2.bin";
@@ -196,7 +202,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (lastIp.length() > 0) ipEdit.setText(lastIp);
         if (lastPort.length() > 0) portEdit.setText(lastPort);
         if (lastPairPort.length() > 0) pairPortEdit.setText(lastPairPort);
-        logEvent("简控 v0.4.1 启动：控制端 Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
+        logEvent("简控 v0.4.2 启动：控制端 Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
         File legacyPlainKey = new File(getFilesDir(), LEGACY_PLAIN_KEY_FILE);
         if (legacyPlainKey.exists() && legacyPlainKey.delete()) {
             logEvent("已清理旧版 5555 密钥文件（v2 起统一用标准 ADB 签名）");
@@ -212,6 +218,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         else logEvent("无线调试（随机端口）尚未配对：仅用 5555 端口时无需配对，直接点连接即可");
         setContentView(root);
         applyImmersiveFullscreen();
+        requestMicPermissionIfNeeded();
         // 横竖屏切换后把悬浮按键条/小标签拉回屏幕内，避免跑出边界。
         root.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
             @Override public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
@@ -1104,6 +1111,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         + "pkill -f jkc_simple.dex 2>/dev/null; pkill -f jkc_simple 2>/dev/null; true", 3000L);
             } catch (Throwable ignored) {}
 
+            int targetSdk = queryTargetSdk(a);
+
             File dex = extractAsset(ASSET_DEX);
             a.push(dex, REMOTE_DEX, 30000L);
             postStatus("已推送服务端 dex（" + dex.length() + " 字节），启动服务端...");
@@ -1114,6 +1123,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             SelfAdb.Stream sh = a.shellStream(cmd, 10000L);
             serverLogStream = sh;
             startServerLogThread(sh);
+            prepareTargetMicHelper(a, targetSdk);
 
             Socket vs = null;
             Throwable last = null;
@@ -1808,6 +1818,81 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 if (statusText != null) statusText.setText(msg);
             }
         });
+    }
+
+    /** v0.4.2：控制端打开时按用户要求弹出麦克风/录音权限授权（不影响目标机采集权限）。 */
+    private void requestMicPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < 23) return;
+        try {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                logEvent("本机麦克风权限：已允许");
+                return;
+            }
+            logEvent("正在申请本机麦克风权限（声音授权弹窗）...");
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+        } catch (Throwable t) {
+            logEvent("申请本机麦克风权限失败：" + oneLine(String.valueOf(t.getMessage())));
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_RECORD_AUDIO) {
+            boolean granted = grantResults != null && grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            logEvent("本机麦克风权限：" + (granted ? "已允许" : "未允许（可到系统设置给简控开麦克风权限）"));
+        }
+    }
+
+    private int queryTargetSdk(SelfAdb a) {
+        try {
+            String out = oneLine(a.shell("getprop ro.build.version.sdk", 2500L));
+            for (int i = 0; i < out.length(); i++) {
+                char c = out.charAt(i);
+                if (c >= '0' && c <= '9') {
+                    int j = i;
+                    while (j < out.length() && out.charAt(j) >= '0' && out.charAt(j) <= '9') j++;
+                    return Integer.parseInt(out.substring(i, j));
+                }
+            }
+        } catch (Throwable ignored) {}
+        return -1;
+    }
+
+    /**
+     * v0.4.2：目标机 Android 9/10 的 ADB Shell 没有 RECORD_AUDIO，直接开麦克风会被系统拒绝。
+     * 这里通过 ADB 免 root 自动安装（pm install -r -g 自动授予 RECORD_AUDIO）并启动一个极小的
+     * 「简控麦克风助手」（com.jkc.mic），由它用系统原生 AudioRecord(MIC) 采集，再经目标机内部
+     * 127.0.0.1:5560 回环交给服务端；音频仍走现有视频 TCP 连接（S_AUDIO 包），不新增局域网音频端口。
+     * Android 11+（SDK >= 30）Shell 自带录音权限，跳过助手直接用服务端 AudioRecord(MIC)。
+     */
+    private void prepareTargetMicHelper(SelfAdb a, int targetSdk) {
+        if (targetSdk >= 30) {
+            logEvent("目标机 Android API " + targetSdk + "：ADB Shell 自带录音权限，直接麦克风采集");
+            return;
+        }
+        try {
+            logEvent("目标机 Android API " + (targetSdk < 0 ? "未知" : String.valueOf(targetSdk))
+                    + "：安装并启动免 root 麦克风助手（自动授予录音权限）...");
+            String path = a.shell("pm path " + MIC_HELPER_PKG + " 2>/dev/null", 3000L);
+            if (path == null || !path.contains("package:")) {
+                File helper = extractAsset(ASSET_MIC_HELPER);
+                a.push(helper, REMOTE_MIC_HELPER, 30000L);
+                String ins = a.shell("pm install -r -g " + REMOTE_MIC_HELPER + " 2>&1", 30000L);
+                logEvent("目标机麦克风助手安装：" + oneLine(ins));
+            } else {
+                try {
+                    a.shell("pm grant " + MIC_HELPER_PKG + " android.permission.RECORD_AUDIO 2>/dev/null", 2500L);
+                } catch (Throwable ignored) {}
+                logEvent("目标机已有麦克风助手，已确认录音权限");
+            }
+            String start = a.shell("am start-foreground-service -n " + MIC_HELPER_PKG + "/.MicService"
+                    + " --es host 127.0.0.1 --ei port 5560 2>&1 || am startservice -n "
+                    + MIC_HELPER_PKG + "/.MicService --es host 127.0.0.1 --ei port 5560 2>&1", 5000L);
+            logEvent("目标机麦克风助手启动：" + oneLine(start));
+        } catch (Throwable t) {
+            logEvent("目标机麦克风助手准备失败（不影响画面/触控）：" + oneLine(String.valueOf(t.getMessage())));
+        }
     }
 
     private File extractAsset(String name) throws IOException {
