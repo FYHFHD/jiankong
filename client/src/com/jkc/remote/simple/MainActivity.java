@@ -6,6 +6,10 @@ import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.net.nsd.NsdManager;
@@ -14,6 +18,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.text.format.DateFormat;
 import android.util.Log;
@@ -66,7 +71,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 简控客户端 v0.3.3：连接 + 显示 + 触控 + 侧边可拖动三大金刚键 + 跟随目标横竖屏 + 局域网 ADB 扫描
+ * 简控客户端 v0.4.0：连接 + 显示 + 触控 + 声音与双向音量同步 + 侧边可拖动三大金刚键 + 跟随目标横竖屏 + 局域网 ADB 扫描
  * + Android 11+ 无线调试随机端口配对（TLS/SPAKE2）+ 智能全屏等比适配（不拉伸）+ 长按日志弹窗（约 3 秒）。
  *
  * 传统 5555：使用 App 私有目录持久化的 ADB 密钥 jkc_adb_key_v2.bin（标准 user@host 注释 + 手工 PKCS#1 SHA1 签名），
@@ -80,11 +85,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final int DEFAULT_ADB_PORT = 5555;
     private static final int VIDEO_PORT = 5556;
     private static final int TOUCH_PORT = 5557;
+    private static final int AUDIO_PORT = 5558;
     private static final byte S_CONFIG = 16;
     private static final byte S_VIDEO = 17;
+    private static final byte S_VOLUME = 18;
     private static final int MAGIC = 0x4A4B5331;
+    private static final int AUDIO_MAGIC = 0x4A4B4341; // "JKCA"
     private static final byte C_TOUCH = 2;
     private static final byte C_KEY = 3;
+    private static final byte C_VOLUME = 4;
     private static final int MAX_PACKET = 16 * 1024 * 1024;
     private static final int TOUCH_QUEUE_MAX = 48;
     private static final String REMOTE_DEX = "/data/local/tmp/jkc_simple_server.dex";
@@ -148,6 +157,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private volatile SelfAdb.Stream serverLogStream;
     private volatile Socket videoSocket;
     private volatile Socket touchSocket;
+    private volatile Socket audioSocket;
+    private volatile boolean audioLoopStarted;
+    private AudioManager audioManager;
+    private volatile int lastLocalVol = -1;
+    private volatile long suppressLocalVolSendUntil = 0L;
+    private volatile boolean remoteVolInitialized;
+    private volatile int remoteVolLevel = -1;
+    private volatile int remoteVolMax = -1;
     private volatile MediaCodec decoder;
     private volatile byte[] csd;
     /** 解码器尚未就绪时先缓存的关键帧（首个 IDR），解码器启动后立即喂入，避免首帧被丢导致开场黑屏到下一个 I 帧（2 秒）。 */
@@ -165,6 +182,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         super.onCreate(savedInstanceState);
         applyImmersiveFullscreen();
         buildUi();
+        audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
+        try { if (audioManager != null) lastLocalVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC); } catch (Throwable ignored) {}
         // 上次连过的 IP/端口直接回填，下次不用重新输入。
         SharedPreferences sp = getSharedPreferences(UI_PREFS, MODE_PRIVATE);
         String lastIp = sp.getString("ip", "");
@@ -173,7 +192,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (lastIp.length() > 0) ipEdit.setText(lastIp);
         if (lastPort.length() > 0) portEdit.setText(lastPort);
         if (lastPairPort.length() > 0) pairPortEdit.setText(lastPairPort);
-        logEvent("简控 v0.3.8 启动：控制端 Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
+        logEvent("简控 v0.4.0 启动：控制端 Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
         File legacyPlainKey = new File(getFilesDir(), LEGACY_PLAIN_KEY_FILE);
         if (legacyPlainKey.exists() && legacyPlainKey.delete()) {
             logEvent("已清理旧版 5555 密钥文件（v2 起统一用标准 ADB 签名）");
@@ -273,7 +292,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         statusText = new TextView(this);
         statusText.setTextColor(Color.WHITE);
         statusText.setTextSize(13);
-        statusText.setText("简控 v0.3.8：连接 + 显示 + 触控\n"
+        statusText.setText("简控 v0.4.0：连接 + 显示 + 触控 + 声音与双向音量同步\n"
                 + "Android 11+ 无线调试：填配对端口+6位配对码点“配对”（只需一次）；连接端口会自动发现/回填，也可点“扫描 ADB 设备”\n"
                 + "长按此处看日志（约3秒）；传统 5555 首次勾选“一律允许/始终允许”并点“允许”后免重复授权");
         statusText.setLongClickable(true);
@@ -1194,9 +1213,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     });
                     if (first) {
                         connected = true;
+                        remoteVolInitialized = false;
+                        remoteVolLevel = -1;
+                        remoteVolMax = -1;
                         postStatus("已连接 " + sizeText);
                         startDecoderIfReady();
                         startTouchLoop(host);
+                        startVolumeSyncLoop();
+                        startAudioLoop(host);
                         ui.post(new Runnable() {
                             @Override public void run() {
                                 panel.setVisibility(View.GONE);
@@ -1209,6 +1233,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         releaseDecoder();
                         startDecoderIfReady();
                     }
+                } else if (type == S_VOLUME && len == 8) {
+                    int cur = in.readInt();
+                    int max = in.readInt();
+                    applyRemoteVolume(cur, max);
                 } else if (type == S_VIDEO && len >= 12) {
                     long ptsUs = in.readLong();
                     int flags = in.readInt();
@@ -1435,6 +1463,163 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         });
     }
 
+    // ---------------- 声音与双向音量同步（v0.4.0） ----------------
+
+    /** 目标机 STREAM_MUSIC 音量变化：按比例同步到控制端媒体音量（静默不弹音量条，不回声）。 */
+    private void applyRemoteVolume(int level, int max) {
+        if (audioManager == null || max <= 0) return;
+        try {
+            int localMax = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            if (localMax <= 0) return;
+            int target = (int) Math.round(level * (double) localMax / max);
+            if (target < 0) target = 0;
+            if (target > localMax) target = localMax;
+            // 首次只记录目标机当前音量，不强行改控制端音量：避免目标机原本静音/低音量时控制端一连接就被压到 0 听不到声音。
+            // 之后任一端按音量键产生变化时，再按比例双向同步。
+            if (!remoteVolInitialized) {
+                remoteVolInitialized = true;
+                remoteVolLevel = level;
+                remoteVolMax = max;
+                return;
+            }
+            if (level == remoteVolLevel && max == remoteVolMax) return;
+            remoteVolLevel = level;
+            remoteVolMax = max;
+            int cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
+            lastLocalVol = target;
+            if (target != cur) {
+                suppressLocalVolSendUntil = SystemClock.uptimeMillis() + 900L;
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "apply remote volume failed", t);
+        }
+    }
+
+    /** 轮询控制端本地音量：用户按手机音量键/音量面板变化后，把比例发给目标机同步。 */
+    private void startVolumeSyncLoop() {
+        if (audioManager == null) return;
+        try { lastLocalVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC); } catch (Throwable ignored) {}
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                while (connected && !destroyed) {
+                    try { Thread.sleep(250L); } catch (InterruptedException ie) { return; }
+                    if (!connected || destroyed || audioManager == null) continue;
+                    try {
+                        int cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
+                        int max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                        if (max <= 0) continue;
+                        if (cur != lastLocalVol) {
+                            lastLocalVol = cur;
+                            if (SystemClock.uptimeMillis() >= suppressLocalVolSendUntil) {
+                                sendVolumeToRemote(cur, max);
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }, "jkc-simple-vol");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void sendVolumeToRemote(int level, int max) {
+        if (!connected || max <= 0) return;
+        byte[] pkt = new byte[13];
+        pkt[0] = C_VOLUME;
+        putIntBE(pkt, 1, 8);
+        putIntBE(pkt, 5, level);
+        putIntBE(pkt, 9, max);
+        enqueueTouch(pkt);
+    }
+
+    /** 音频通道 TCP 5558：读 16 字节头后用 AudioTrack 播放原始 PCM（目标机 REMOTE_SUBMIX 采集）。 */
+    private void startAudioLoop(final String host) {
+        if (audioLoopStarted) return;
+        audioLoopStarted = true;
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() { audioLoop(host); }
+        }, "jkc-simple-audio");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void audioLoop(String host) {
+        Socket as = null;
+        AudioTrack track = null;
+        try {
+            Throwable last = null;
+            for (int i = 0; i < 20 && connected && !destroyed; i++) {
+                Socket s = null;
+                try {
+                    s = new Socket();
+                    s.setTcpNoDelay(true);
+                    s.connect(new InetSocketAddress(host, AUDIO_PORT), 500);
+                    as = s;
+                    audioSocket = s;
+                    break;
+                } catch (Throwable e) {
+                    last = e;
+                    if (s != null) try { s.close(); } catch (Throwable ignored) {}
+                    try { Thread.sleep(150L); } catch (InterruptedException ie) { return; }
+                }
+            }
+            if (as == null) {
+                logEvent("声音通道连接失败：" + oneLine(String.valueOf(last)));
+                return;
+            }
+            DataInputStream in = new DataInputStream(as.getInputStream());
+            int magic = in.readInt();
+            int rate = in.readInt();
+            int ch = in.readInt();
+            int bits = in.readInt();
+            if (magic != AUDIO_MAGIC || rate <= 0 || ch < 1 || ch > 2 || bits != 16) {
+                logEvent("目标机没有传声音：系统不允许采集（Android 11+ 才免 root 采集系统声音；Android 9/10 需系统权限）");
+                return;
+            }
+            int chMask = ch == 2 ? AudioFormat.CHANNEL_OUT_STEREO : AudioFormat.CHANNEL_OUT_MONO;
+            int min = AudioTrack.getMinBufferSize(rate, chMask, AudioFormat.ENCODING_PCM_16BIT);
+            int bufSize = Math.max(min > 0 ? min * 2 : 8192, rate * ch * 2 / 25);
+            AudioTrack t = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                            .build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(rate)
+                            .setChannelMask(chMask)
+                            .build())
+                    .setBufferSizeInBytes(bufSize)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build();
+            t.play();
+            track = t;
+            logEvent("声音已开启：" + rate + "Hz " + (ch == 2 ? "立体声" : "单声道"));
+            int chunk = Math.max(1024, (rate / 50) * ch * 2);
+            byte[] pcm = new byte[chunk];
+            while (connected && !destroyed) {
+                int n = in.read(pcm);
+                if (n < 0) break;
+                int off = 0;
+                while (off < n) {
+                    int w = t.write(pcm, off, n - off);
+                    if (w <= 0) break;
+                    off += w;
+                }
+            }
+        } catch (Throwable e) {
+            if (connected && !destroyed) Log.w(TAG, "audio loop ended: " + e);
+        } finally {
+            if (audioSocket == as) audioSocket = null;
+            if (as != null) try { as.close(); } catch (Throwable ignored) {}
+            if (track != null) {
+                try { track.stop(); } catch (Throwable ignored) {}
+                try { track.release(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
     // ---------------- 触控/按键：独立 TCP 5557 ----------------
 
     private void startTouchLoop(final String host) {
@@ -1568,6 +1753,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         Socket ts = touchSocket;
         touchSocket = null;
         if (ts != null) try { ts.close(); } catch (Throwable ignored) {}
+        Socket as = audioSocket;
+        audioSocket = null;
+        audioLoopStarted = false;
+        if (as != null) try { as.close(); } catch (Throwable ignored) {}
         releaseDecoder();
         SelfAdb.Stream sh = serverLogStream;
         serverLogStream = null;

@@ -21,11 +21,13 @@ import java.nio.ByteBuffer;
  * 协议（大端）：
  *   触控 type=2: [4B action][4B count][count * (4B id, 4B x, 4B y)]
  *   按键 type=3: [4B action][4B keyCode]
+ *   音量 type=4: [4B level][4B max]（客户端按本地音量比例发送，服务端按目标机最大音量等比换算后写 STREAM_MUSIC）
  */
 public final class TouchServer {
     public static final int DEFAULT_PORT = 5557;
     private static final byte C_TOUCH = 2;
     private static final byte C_KEY = 3;
+    private static final byte C_VOLUME = 4;
 
     private TouchServer() {}
 
@@ -168,6 +170,20 @@ public final class TouchServer {
                 bb.limit(len);
                 if (type == C_KEY && len >= 8) {
                     injector.key(bb.getInt(), bb.getInt());
+                    continue;
+                }
+                if (type == C_VOLUME && len >= 8) {
+                    int level = bb.getInt();
+                    int max = bb.getInt();
+                    if (max > 0) {
+                        int targetMax = AudioVolume.getMaxVolume();
+                        if (targetMax > 0) {
+                            int target = (int) Math.round(level * (double) targetMax / max);
+                            if (target < 0) target = 0;
+                            if (target > targetMax) target = targetMax;
+                            AudioVolume.setVolume(target);
+                        }
+                    }
                     continue;
                 }
                 if (type != C_TOUCH || len < 8) continue;

@@ -32,14 +32,16 @@ import java.util.List;
  *     S_CONFIG=16: [1B type][4B len=24][4B magic "JKS1"][4B 编码宽][4B 编码高][4B rotation]
  *                  [4B 触控宽][4B 触控高]（编码分辨率可能为 720p 兜底，触控坐标始终按目标原分辨率）
  *     S_VIDEO=17 : [1B type][4B len=12+N][8B ptsUs][4B flags][N 字节 H.264 Annex-B]
- *   触控独立 TCP 5557，见 TouchServer。
+ *    S_VOLUME=18: [1B type][4B len=8][4B cur][4B max]（目标机 STREAM_MUSIC 音量变化，用于双向音量同步）
+ *   触控独立 TCP 5557，见 TouchServer；音频独立 TCP 5558，见 AudioServer。
  *
- * 启动：命令行参数 1 = 视频端口（默认 5556），触控端口 = 视频端口 + 1。
+ * 启动：命令行参数 1 = 视频端口（默认 5556），触控端口 = 视频端口 + 1，音频端口 = 视频端口 + 2。
  */
 public final class Server {
     public static final int DEFAULT_PORT = 5556;
     private static final byte S_CONFIG = 16;
     private static final byte S_VIDEO = 17;
+    private static final byte S_VOLUME = 18;
     private static final int MAGIC = 0x4A4B5331;
 
     private Server() {}
@@ -58,6 +60,7 @@ public final class Server {
                 + " device=" + Build.MANUFACTURER + " " + Build.MODEL);
 
         try { TouchServer.startAsync(port + 1); } catch (Throwable t) { log("touch start failed", t); }
+        try { AudioServer.startAsync(port + 2); } catch (Throwable t) { log("audio start failed", t); }
         try { serve(port); } catch (Throwable t) { log("fatal", t); }
     }
 
@@ -594,11 +597,33 @@ public final class Server {
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             long startNs = System.nanoTime();
             boolean gotFrame = false;
+            int lastVol = -1, lastVolMax = -1;
+            long lastVolPollNs = 0L;
             while (alive) {
                 if (displayChangePending) {
                     displayChangePending = false;
                     log("restart encoder for rotation/size change");
                     return ENC_DISPLAY_CHANGED;
+                }
+                long volNow = System.nanoTime();
+                if (volNow - lastVolPollNs >= 250_000_000L) {
+                    lastVolPollNs = volNow;
+                    int cur = AudioVolume.getVolume();
+                    int max = AudioVolume.getMaxVolume();
+                    if (cur >= 0 && max > 0 && (cur != lastVol || max != lastVolMax)) {
+                        lastVol = cur;
+                        lastVolMax = max;
+                        byte[] vp = new byte[8];
+                        putInt(vp, 0, cur);
+                        putInt(vp, 4, max);
+                        try {
+                            sendPacket(S_VOLUME, vp, 0, vp.length);
+                        } catch (IOException ioe) {
+                            log("send volume failed: " + describe(ioe));
+                            alive = false;
+                            return ENC_SOCKET_DEAD;
+                        }
+                    }
                 }
                 int idx;
                 try {

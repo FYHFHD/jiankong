@@ -1,0 +1,49 @@
+简控 v0.4.0 静态核对报告
+========================
+日期：2026-12-31
+
+1) 声音传输
+- 服务端新增 AudioServer.java：
+  - 监听端口 = Server.main 传入 port + 2，默认 5556+2=5558；Server.main 在 serve(port) 前调用 AudioServer.startAsync(port + 2)。
+  - AudioRecord 音源 8（REMOTE_SUBMIX）；候选顺序：48000/2、44100/2、48000/1、44100/1；16-bit PCM。
+  - 客户端连上后发送 16 字节大端头：magic=0x4A4B4341("JKCA")、sampleRate、channels、bits=16。
+  - 采集失败（构造/startRecording 抛异常或 state 非 INITIALIZED/RECORDING）→ 仍发头但 sampleRate=0，日志 `audio capture unavailable (REMOTE_SUBMIX denied or unsupported): …`；仅结束音频连接，不影响视频/触控线程。
+  - 采集成功 → 日志 `audio capture started <rate>Hz <ch>ch source=REMOTE_SUBMIX`，循环 read 后 write 到音频 socket；音频 socket 断开会 stop/release AudioRecord。
+- 客户端 MainActivity：
+  - 新增常量 AUDIO_PORT=5558、AUDIO_MAGIC=0x4A4B4341、audioSocket/audioLoopStarted。
+  - 首个 S_CONFIG 到达（first）后调用 startAudioLoop(host)；后台线程连接 5558（最多 20 次 ×150ms）。
+  - 读取 4 个 int 头；magic 不符或 rate<=0/ch<1/ch>2/bits!=16 时只 logEvent“目标机没有传声音：系统不允许采集（Android 11+ 才免 root 采集系统声音；Android 9/10 需系统权限）”，不关闭视频连接。
+  - 有效头：AudioTrack.Builder（USAGE_MEDIA / CONTENT_TYPE_MOVIE / ENCODING_PCM_16BIT / CHANNEL_OUT_STEREO 或 MONO / MODE_STREAM），play 后循环 read → write；finally 关闭 socket 并 stop/release AudioTrack。
+  - closeConnection() 关闭 audioSocket 并 reset audioLoopStarted。
+
+2) 双向音量同步
+- 协议：
+  - 服务端 Server.java S_VOLUME=18，payload 8 字节 [cur,max]；sendPacket(byte, byte[], off, len) 写 [type][len][payload]。
+  - 触控协议 TouchServer.java C_VOLUME=4，payload 8 字节 [level,max]；客户端 sendVolumeToRemote 构造 13 字节包 [type=4][len=8][level][max] 入 touchQueue。
+- 服务端 AudioVolume.java：
+  - ServiceManager.getService("audio") → IAudioService$Stub.asInterface → 反射 getStreamVolume(int)/getStreamMaxVolume(int)/setStreamVolume(int,int,int,String)。
+  - STREAM_MUSIC=3；setStreamVolume 调用参数 (3, index, 0, "com.android.shell")；失败只记日志返回 false。
+  - Server.encodeLoop() 每 250ms 轮询 cur/max，任一变化发 S_VOLUME；发送失败返回 ENC_SOCKET_DEAD。
+  - TouchServer.handle() 处理 C_VOLUME：round(level * targetMax / max) 夹取 0..targetMax 后 setVolume。
+- 客户端：
+  - audioManager 初始化；lastLocalVol 记录本地媒体音量。
+  - startVolumeSyncLoop() 每 250ms 轮询本地 STREAM_MUSIC，cur != lastLocalVol 且不在 900ms 抑制窗内则 sendVolumeToRemote(cur,max)；S_CONFIG first 时重置 remoteVolInitialized=false 并启动。
+  - applyRemoteVolume(level,max)：第一次 remoteVolInitialized=false 时只记录目标机档位（避免连接即把控制端压到 0/低音量）；相同 (level,max) 重复包直接 return；之后按 round(level/localMax) 等比映射；若与当前不同，设置 suppressLocalVolSendUntil=now+900ms 并 audioManager.setStreamVolume(STREAM_MUSIC,target,0)（不弹音量条）。
+  - 防回声：收到远端同步后 900ms 不回发；本机音量变化才发 C_VOLUME。
+  - closeConnection() 后 while(connected) 的同步线程退出。
+
+3) 系统权限边界核对（AOSP 源码）
+- Android 9 packages/Shell/AndroidManifest.xml：仅 MANAGE_AUDIO_POLICY，无 RECORD_AUDIO / CAPTURE_AUDIO_OUTPUT。
+- Android 10 packages/Shell/AndroidManifest.xml：仅 MANAGE_AUDIO_POLICY 等，无 RECORD_AUDIO / CAPTURE_AUDIO_OUTPUT。
+- Android 11 packages/Shell/AndroidManifest.xml：新增 RECORD_AUDIO 与 CAPTURE_AUDIO_OUTPUT。
+- 结论：Android 11+ 目标机可免 root 采集 REMOTE_SUBMIX；Android 9/10 目标机大概率被系统拒绝，已按“尝试 + 明确日志 + 不影响视频/触控/音量同步”处理。
+
+4) 构建与产物
+- 服务端/客户端 android-36 SDK 编译通过，R8 通过，APK v2/v3 签名验证通过。
+- APK：versionCode=21 versionName=0.4.0，包名 com.jkc.remote.simple，minSdk 24 / targetSdk 28，权限仅 INTERNET。
+- APK 大小：156,923 字节；SHA-256：4641f6ee55c400108c44897ee8f670cfbd182351874771b15cbd571521d49a81。
+- build/classes.dex：102,684 字节；SHA-256：30acd0bbb211bd6f86ff1d63f5548f5f57d414e16ebd9ed2136f1c9305089f02。
+- client/assets/jkc_simple_server.dex：27,636 字节；SHA-256：426c07e981b19a67ac18f763335d3f5e1e59abb769b9272d325e8163fea488c8。
+- 签名证书 SHA-256：6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9（与 v0.2.0–v0.3.8 一致）。
+- JVM 自检 50/50、SPAKE2 512/512 通过。
+- 未真机实测：无 Android 真机 / 海信电视 / 华为 Android 10 真机；实际出声、音频延迟、双向音量联动及旧系统权限拒绝日志需用户装机确认。
