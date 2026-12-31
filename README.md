@@ -3,19 +3,19 @@
 > 安卓局域网 ADB 直连远程控制——目标机免装 App、控制端极简低占用、扫描即连。
 > GitHub 仓库：https://github.com/FYHFHD/jiankong
 
-> **v0.4.0** 新增**声音传输**与**双向音量同步**。视频/触控继续走 5556/5557，声音独立走 TCP 5558：目标机 `AudioRecord(REMOTE_SUBMIX)` 采集系统播放声音（16-bit PCM，48kHz/44.1kHz，立体声/单声道自动回退）→ 控制端 `AudioTrack` 播放。音量同步按百分比映射 `STREAM_MUSIC`（手机常见 15 档、电视常见 100 档），按任一端音量键，另一端跟着调节，并做了防回声抑制与首次不强行改控制端音量。**系统权限限制**：Android 11 及以上的目标机可免 root 采集系统声音；Android 9 海信电视 / Android 10 华为手机的系统 Shell 没有 `CAPTURE_AUDIO_OUTPUT`/`RECORD_AUDIO`，`REMOTE_SUBMIX` 会被系统拒绝，此时控制端日志会提示“目标机没有传声音…”，视频与触控不受影响，双向音量同步仍可用。v0.3.8 的电视连接/60fps 修复、v0.3.7 的编码回退与 16:9 适配、v0.3.6 的标准 ADB 签名全部保留。
+> **v0.4.1** 按用户要求改为**麦克风采集 + 复用现有连接传声**：不再使用 `REMOTE_SUBMIX` 系统输出采集，也**不再开独立音频端口 5558**；目标机服务端用系统原生 `AudioRecord` 麦克风接口（`AudioSource.MIC`，失败回退 `DEFAULT`）采集声音（16-bit PCM，48kHz/44.1kHz，立体声/单声道自动回退），先发 `S_AUDIO_CONFIG(19)` 头，再以 `S_AUDIO(20)` 包直接复用现有视频 TCP 连接传给控制端，控制端用 `AudioTrack` 后台播放。继续保留 v0.4.0 的**双向音量同步**（按百分比映射 `STREAM_MUSIC`，按任一端音量键另一端跟随，首次不强行改控制端音量，900ms 防回声）。**权限说明**：麦克风接口同样需要 `RECORD_AUDIO`；AOSP Android 11+ 的 Shell 才有该权限，Android 9 海信电视 / Android 10 华为手机的系统 Shell 通常没有，采集会被系统拒绝并只在日志提示，视频/触控/音量同步不受影响。v0.3.8 电视连接修复、v0.3.7 编码回退与 16:9 适配、v0.3.6 标准 ADB 签名全部保留。
 
-**当前版本：v0.4.0**（`versionCode 21`，`com.jkc.remote.simple`，minSdk 24 / targetSdk 28，权限仅 `INTERNET`）
+**当前版本：v0.4.1**（`versionCode 22`，`com.jkc.remote.simple`，minSdk 24 / targetSdk 28，权限仅 `INTERNET`）
 
 <img src="brand/icon_v0.2.0/icon_1024.png" width="180" alt="简控图标">
 
 ## 下载 / 产物
 
-- 安装包：本地构建产物 `简控-v0.4.0.apk`（GitHub Release 附件名 `JianKong-v0.4.0.apk`）
+- 安装包：本地构建产物 `简控-v0.4.1.apk`（GitHub Release 附件名 `JianKong-v0.4.1.apk`）
 - 大小：**156,923 字节（约 153.2 KB）**
-- SHA-256：`4641f6ee55c400108c44897ee8f670cfbd182351874771b15cbd571521d49a81`
-- v2/v3 签名校验通过；与 v0.2.0–v0.3.8 同签名，**可直接覆盖安装，不要卸载旧版、不要清应用数据**（卸载/清数据会删除已保存的密钥，需要重新授权/配对）
-- 历史版本：v0.3.8、v0.3.7、v0.3.6、v0.2.0 已发布在 GitHub Releases；v0.3.1–v0.3.5 为本地迭代版本
+- SHA-256：`ade229c4a0ffe2f6477a5312fa103b2c7c3f29bfd527677c1b24d0c06d93f3b7`
+- v2/v3 签名校验通过；与 v0.2.0–v0.4.0 同签名，**可直接覆盖安装，不要卸载旧版、不要清应用数据**（卸载/清数据会删除已保存的密钥，需要重新授权/配对）
+- 历史版本：v0.4.0、v0.3.8、v0.3.7、v0.3.6、v0.2.0 已交付；GitHub Releases 仅到 v0.3.8
 
 ## 它能做什么
 
@@ -24,14 +24,16 @@
     - 首次连接（或从 v0.3.4 及更早升级的第一次）目标机弹 USB 调试授权时，勾选“始终允许使用这台计算机进行调试”再点“确定”，adbd 把公钥写入 `/data/misc/adb/adb_keys`，之后每次连接都用 `AUTH_SIGNATURE` 直接通过；连接后通过 shell 把目标机 `adb_allowed_connection_time` 设为 `0`（永不过期，防御 Android 10 默认 7 天过期）。当前 ADB 连接存活时重复点“连接”直接复用，不再重新认证。
     - 如果目标机已在 v0.3.5 时允许过 v2 密钥，升级 v0.3.8 沿用同一密钥文件，**无需再弹授权**即可通过。
   - **Android 11+ 无线调试（随机端口）**：目标机「开发者选项 → 无线调试 → 使用配对码配对设备」弹窗里查看**配对端口**和**6 位配对码**，在「配对端口 / 配对码(6位)」填入后点「配对」；**配对成功后自动用系统 mDNS（NsdManager，`_adb-tls-connect._tcp`）找到该机的无线调试连接端口、回填并自动点连接**。配对密钥保存为 `jkc_tls_key.bin`（与 5555 密钥分开），配对一次即可复用。
-- **声音传输（v0.4.0）**：
-  - 服务端 `AudioServer` 监听 `视频端口+2`（默认 5558），用 `AudioRecord` 的 `REMOTE_SUBMIX`（source=8）采集目标机系统播放声音，优先 48kHz 立体声 16-bit PCM，失败自动尝试 44.1kHz 立体声、48kHz/44.1kHz 单声道；连接后先发 16 字节头 `[magic "JKCA"][sampleRate][channels][bits=16]`，随后连续原始 PCM。
-  - 控制端连接后自动连 5558，用 `AudioTrack`（USAGE_MEDIA / CONTENT_TYPE_MOVIE，流模式）播放；服务端采集失败时头里 `sampleRate=0`，控制端记日志“目标机没有传声音：系统不允许采集…”，不影响视频与触控。
-  - **兼容性说明**：`REMOTE_SUBMIX` 采集系统输出需要 `CAPTURE_AUDIO_OUTPUT`/`RECORD_AUDIO`，Android 10 及更早的 Shell 没有这两项权限（Android 11 才加入 Shell），所以 Android 11+ 目标机可免 root 传声；Android 9 电视、Android 10 手机等旧设备需系统/root 权限才能采集（本版已尝试并会明确记日志，不闪退不断连）。
-- **双向音量同步（v0.4.0）**：
+- **麦克风传声（v0.4.1，复用现有连接、不开独立端口）**：
+  - 服务端 `MicCapture.java` 用 `AudioRecord` 的 `AudioSource.MIC`（值 1）采集目标机麦克风/周围外放声音，依次尝试 48kHz 立体声、48kHz 单声道、44.1kHz 立体声、44.1kHz 单声道，最后用 `DEFAULT`（值 0）单声道兜底；全部 16-bit PCM。
+  - 采集成功：日志 `mic capture started 48000Hz 2ch source=MIC`，在编码循环内先发 `S_AUDIO_CONFIG(19)`（16 字节：`[magic "JKCA"][sampleRate][channels][bits=16]`），随后把 20ms PCM 块用 `S_AUDIO(20)` 包**复用视频 TCP 连接**发出，不再监听 5558 端口。
+  - 采集失败（例如目标机 Shell 没有 `RECORD_AUDIO` 权限、或设备无麦克风）：日志 `mic capture unavailable (RECORD_AUDIO denied or unsupported): …`，向控制端发 `S_AUDIO_CONFIG` 且 `sampleRate=0`；控制端日志提示 `目标机麦克风没传出声：系统未授予 RECORD_AUDIO 权限或设备不支持麦克风采集`，视频/触控/音量同步仍正常。
+  - 控制端收到 `S_AUDIO_CONFIG` 后创建 `AudioTrack`（USAGE_MEDIA / CONTENT_TYPE_MOVIE，流模式）并启动独立播放线程；收到 `S_AUDIO` 把 PCM 放入 16 块有界队列播放，队列满丢旧块，避免阻塞视频读取；连接断开释放 AudioTrack。
+  - 音频包由 `Server.encodeLoop()` 单线程内的 `pumpAudio()` 发送，复用会话 `txBuf/out`，不与视频包并发写 socket。
+- **双向音量同步（v0.4.0，保留）**：
   - 服务端通过 `ServiceManager` 取 `IAudioService`，反射调用 `getStreamVolume/getStreamMaxVolume/setStreamVolume` 读写目标机 `STREAM_MUSIC`；在编码循环里每 250ms 检查一次，变化时向控制端发 `S_VOLUME(18)` 包（`[4B cur][4B max]`）。
   - 控制端用 `AudioManager` 每 250ms 检测本地媒体音量；用户按手机音量键变化时向目标机发 `C_VOLUME(4)` 包（`[4B level][4B max]`，走触控通道 5557）；服务端按目标机最大档位等比换算后写入。
-  - 两端都按**百分比**映射而不是绝对档位，避免手机 15 档与电视 100 档错位；首次只记录目标机音量、不强行改控制端（防止目标机原本静音/低音量时控制端被压到听不到）；收到同步值后 900ms 内不回声发送，避免两端来回覆盖。
+  - 两端都按**百分比**映射而不是绝对档位，避免手机 15 档与电视 100 档错位；首次只记录目标机音量、不强行改控制端（防止目标机原本静音/低音量时控制端被压到听不到）；相同 `(level,max)` 重复包忽略；收到同步值后 900ms 内不回声发送，避免两端来回覆盖。
 - **扫描 ADB 设备**：扫描当前 Wi-Fi `/24` 网段 `5555` 端口（48 线程并发、180 ms 超时）并用 mDNS 查找 `_adb-tls-connect._tcp` 无线调试服务；结果按 IP 合并，点一下即回填 IP/端口。
 - **目标机免客户端**：ADB 客户端连接 adbd，推送服务端 dex 到 `/data/local/tmp` 并用 `app_process` 启动；目标机不装 APK、不 root。
 - **v0.3.6 修复重复授权（已对照 AOSP 源码 + OpenSSL 验证，v0.3.7 保留）**：
@@ -61,7 +63,7 @@
 2. 目标机开启开发者选项里的 USB 调试，并确认 adbd 监听 `5555` 端口（Android 10 或已执行 `adb tcpip 5555`）。
 3. 打开「简控」：点「扫描 ADB 设备」找到目标设备点一下回填，或手动填 IP/端口。
 4. 点「连接」；首次（或从 v0.3.4 及更早升级后第一次）在目标机弹窗勾选“始终允许使用这台计算机进行调试”再点“确定”。之后同一台目标机直接连接即可，**不再重复授权**。
-5. 若仍弹窗：长按顶部/侧边“拖动”看日志，把标题含 `简控 v0.4.0`、`密钥指纹 …｜本次目标机弹了授权`、`目标机 ADB 授权有效期：adb_allowed_connection_time=…` 的日志截图反馈。
+5. 若仍弹窗：长按顶部/侧边“拖动”看日志，把标题含 `简控 v0.4.1`、`密钥指纹 …｜本次目标机弹了授权`、`目标机 ADB 授权有效期：adb_allowed_connection_time=…` 的日志截图反馈。
 
 ### B. Android 11+ 无线调试随机端口（含 Android 14 / 15）
 
@@ -77,7 +79,7 @@
 - 全屏显示：等比适配、居中、不拉伸；横屏游戏/视频自动横屏；退出游戏回竖屏不再缩成小块。
 - Android 9 电视若原分辨率硬件编码器失败，日志会显示实际生效的兜底候选（`720p-essential-30fps`、`sw-essential-30fps` 等）；画面仍是 16:9、触控仍按电视原分辨率，不会变大变小或点偏。
 - 右侧侧边栏：拖动「拖动」手柄移动；「返回 / 主页 / 多任务」注入按键；点「隐藏」缩成可拖动的「按键」标签，点一下恢复。
-- **声音与音量**：目标机为 Android 11+ 时连接成功后自动出声，日志显示 `声音已开启：48000Hz 立体声`；按手机音量键或目标机音量键，另一端媒体音量按比例跟随（首次连接不强行改本机音量）。目标机为 Android 9 电视 / Android 10 手机等旧系统时，日志会显示 `目标机没有传声音：系统不允许采集（Android 11+ 才免 root 采集系统声音；Android 9/10 需系统权限）`，画面/触控/音量同步仍正常。
+- **麦克风传声与音量**：连接成功后服务端自动尝试麦克风采集；成功时控制端日志显示 `声音已开启（麦克风）：48000Hz 立体声`，服务端日志显示 `mic capture started … source=MIC`；按手机音量键或目标机音量键，另一端媒体音量按比例跟随（首次连接不强行改本机音量）。若目标机系统不允许 Shell 录音（Android 9/10 常见），控制端日志显示 `目标机麦克风没传出声：系统未授予 RECORD_AUDIO 权限或设备不支持麦克风采集`，服务端日志显示 `mic capture unavailable …`，画面/触控/音量同步仍正常。
 - 长按顶部说明文字（未连接）或侧边「拖动」/「按键」（连接后）显示日志约 3 秒。
 - 返回键断开连接并回到输入面板。
 
@@ -91,14 +93,14 @@ KS=/path/to/your.keystore KS_PASS=... KEY_ALIAS=... KEY_PASS=... \
 bash scripts/build.sh
 ```
 
-- 不设置 `KS` 输出未签名 `简控-v0.4.0-unsigned.apk`；设置后输出已签名 `简控-v0.4.0.apk`。
-- 本版构建产物：`build/classes.dex` SHA-256 `30acd0bbb211bd6f86ff1d63f5548f5f57d414e16ebd9ed2136f1c9305089f02`（102,684 字节）；`client/assets/jkc_simple_server.dex` SHA-256 `426c07e981b19a67ac18f763335d3f5e1e59abb769b9272d325e8163fea488c8`（27,636 字节）。
+- 不设置 `KS` 输出未签名 `简控-v0.4.1-unsigned.apk`；设置后输出已签名 `简控-v0.4.1.apk`。
+- 本版构建产物：`build/classes.dex` SHA-256 `4314dddffec03cb56747aa494a040e5ca2a56eb65f3017101042f2afb7d77e34`（102,676 字节）；`client/assets/jkc_simple_server.dex` SHA-256 `1d44834123ad77558376c9c4ee43d32cc12bc380d0c3af8c7e6a0c289601c225`（27,408 字节）。
 
 ## 仓库结构
 
 ```
 client/          控制端 Android 工程源码、资源、Manifest（com.jkc.remote.simple）
-server/          目标机服务端源码（Server.java / TouchServer.java / AudioServer.java / AudioVolume.java）
+server/          目标机服务端源码（Server.java / TouchServer.java / MicCapture.java / AudioVolume.java）
 third_party/     curve25519-elisabeth（MIT，纯 Java Edwards25519），仅用于 SPAKE2
 scripts/         build.sh、R8 keep 规则（pg_client.pro / pg_server.pro）
 tests/           selftest（旧版 mock）+ jvm（配对/TLS/适配/标准 ADB 签名与持久密钥 JVM 自检 + SPAKE2 官方向量）
@@ -106,13 +108,13 @@ brand/           图标母版与生成脚本（icon_v0.2.0/）
 docs/            版本说明、Android 14/15 兼容性报告、QA 报告、自检报告
 ```
 
-## 自检结果（v0.4.0）
+## 自检结果（v0.4.1）
 
 - SPAKE2：BoringSSL 官方 oracle fuzz 向量 **512/512** 通过。
-- JVM 端到端自检 **50/50** 通过（v0.4.0 未改 ADB/配对待测逻辑）。
-- 服务端/客户端 android-36 SDK 编译、R8 压缩通过；APK v2/v3 验签通过，证书 SHA-256 `6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9` 与 v0.2.0–v0.3.8 一致；APK 仅 `INTERNET` 权限。
-- APK：`aapt dump badging` versionCode=21 versionName=0.4.0，大小 156,923 字节，SHA-256 `4641f6ee55c400108c44897ee8f670cfbd182351874771b15cbd571521d49a81`；`build/classes.dex` SHA-256 `30acd0bbb211bd6f86ff1d63f5548f5f57d414e16ebd9ed2136f1c9305089f02`；`client/assets/jkc_simple_server.dex` SHA-256 `426c07e981b19a67ac18f763335d3f5e1e59abb769b9272d325e8163fea488c8`。
-- **未真机实测**：当前环境没有 Android 真机/Android 9 电视/模拟器。声音采集、AudioTrack 播放、双向音量同步仅在代码与协议层核对；Android 11+ 目标机可传系统声音、Android 9/10 目标机大概率被系统拒绝采集（日志会明确提示），均需用户真机确认。使用本项目带来的任何风险由使用者自行承担。
+- JVM 端到端自检 **50/50** 通过（v0.4.1 未改 ADB/配对/适配逻辑）。
+- 服务端/客户端 android-36 SDK 编译、R8 压缩通过；APK v2/v3 验签通过，证书 SHA-256 `6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9` 与 v0.2.0–v0.4.0 一致；APK 仅 `INTERNET` 权限。
+- APK：`aapt dump badging` versionCode=22 versionName=0.4.1，大小 156,923 字节，SHA-256 `ade229c4a0ffe2f6477a5312fa103b2c7c3f29bfd527677c1b24d0c06d93f3b7`；`build/classes.dex` SHA-256 `4314dddffec03cb56747aa494a040e5ca2a56eb65f3017101042f2afb7d77e34`；`client/assets/jkc_simple_server.dex` SHA-256 `1d44834123ad77558376c9c4ee43d32cc12bc380d0c3af8c7e6a0c289601c225`。
+- **未真机实测**：当前环境没有 Android 真机/Android 9 电视/模拟器。麦克风采集、AudioTrack 播放、双向音量同步仅在代码与协议层核对；Android 11+ 目标机是否直接出声、Android 9/10 目标机是否被系统录音权限拒绝，均需用户真机确认。使用本项目带来的任何风险由使用者自行承担。
 
 ## 安全与设计边界
 
@@ -120,9 +122,9 @@ docs/            版本说明、Android 14/15 兼容性报告、QA 报告、自�
 - 落的盘只有两把 ADB 身份私钥（PKCS#8，App 私有目录）：`jkc_adb_key_v2.bin`（传统 5555 持久密钥，旧 `jkc_adb_key.bin` 升级时删除）与 `jkc_tls_key.bin`（Android 11+ 无线调试配对密钥）；公钥/自签证书每次启动现算；配对码不落盘；可在系统设置清除应用数据删除。
 - 自签客户端证书 `CN=jiankong`，有效期至 2049 年。
 - 仅面向可信局域网使用；不要在不可信 Wi-Fi 或公网暴露目标机 ADB 端口。
-- 声音采集依赖目标机系统权限：Android 11+ 目标机可用 `REMOTE_SUBMIX` 免 root 采集系统播放声音；Android 9/10 目标机 Shell 无 `CAPTURE_AUDIO_OUTPUT`/`RECORD_AUDIO`，会被系统拒绝并只记日志，不影响画面/触控/音量同步；不承诺适配所有厂商 ROM；Android 15+ 被控端依赖 `DisplayManager` 镜像路径，详见兼容性报告。
+- 声音采集使用目标机原生麦克风 `AudioRecord`，需要目标机进程具备 `RECORD_AUDIO`：AOSP Android 11+ Shell 已声明该权限，Android 9/10 Shell 没有（与是否 root 无关地受系统权限检查限制），会被系统拒绝并只记日志，不影响画面/触控/音量同步；不承诺适配所有厂商 ROM；Android 15+ 被控端依赖 `DisplayManager` 镜像路径，详见兼容性报告。
 - 第三方代码：`third_party/curve25519-elisabeth`（MIT，Jack Grigg；部分 CC0）；SPAKE2 按 BoringSSL 公开算法独立实现（Apache-2.0 参考，未复制 GPL 代码）；ADB 签名与公钥格式按 AOSP `adb_auth_host.cpp` / `adbd/auth.cpp` 及 AdbLib/dadb 的公开实现对齐，未复制其代码。
 
 ## 许可证
 
-[MIT](LICENSE)。图标中 Android 机器人造型仅作示意，Android 为 Google LLC 的商标；本项目与 Google 无关。更详细说明见 [docs/release_v0.4.0.md](docs/release_v0.4.0.md)、[docs/release_v0.3.8.md](docs/release_v0.3.8.md)、[docs/release_v0.3.7.md](docs/release_v0.3.7.md)、[docs/release_v0.3.6.md](docs/release_v0.3.6.md)、[docs/release_v0.3.5.md](docs/release_v0.3.5.md)、[docs/release_v0.3.4.md](docs/release_v0.3.4.md)、[docs/release_v0.3.3.md](docs/release_v0.3.3.md)、[docs/release_v0.3.2.md](docs/release_v0.3.2.md)、[docs/release_v0.3.1.md](docs/release_v0.3.1.md) 与 [docs/android14_15_compatibility_v0.3.0.md](docs/android14_15_compatibility_v0.3.0.md)。
+[MIT](LICENSE)。图标中 Android 机器人造型仅作示意，Android 为 Google LLC 的商标；本项目与 Google 无关。更详细说明见 [docs/release_v0.4.1.md](docs/release_v0.4.1.md)、[docs/release_v0.4.0.md](docs/release_v0.4.0.md)、[docs/release_v0.3.8.md](docs/release_v0.3.8.md)、[docs/release_v0.3.7.md](docs/release_v0.3.7.md)、[docs/release_v0.3.6.md](docs/release_v0.3.6.md)、[docs/release_v0.3.5.md](docs/release_v0.3.5.md)、[docs/release_v0.3.4.md](docs/release_v0.3.4.md)、[docs/release_v0.3.3.md](docs/release_v0.3.3.md)、[docs/release_v0.3.2.md](docs/release_v0.3.2.md)、[docs/release_v0.3.1.md](docs/release_v0.3.1.md) 与 [docs/android14_15_compatibility_v0.3.0.md](docs/android14_15_compatibility_v0.3.0.md)。

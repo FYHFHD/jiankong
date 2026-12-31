@@ -21,6 +21,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.List;
 
 /**
@@ -33,16 +34,23 @@ import java.util.List;
  *                  [4B 触控宽][4B 触控高]（编码分辨率可能为 720p 兜底，触控坐标始终按目标原分辨率）
  *     S_VIDEO=17 : [1B type][4B len=12+N][8B ptsUs][4B flags][N 字节 H.264 Annex-B]
  *    S_VOLUME=18: [1B type][4B len=8][4B cur][4B max]（目标机 STREAM_MUSIC 音量变化，用于双向音量同步）
- *   触控独立 TCP 5557，见 TouchServer；音频独立 TCP 5558，见 AudioServer。
+ *    S_AUDIO_CONFIG=19: [1B type][4B len=16][4B magic "JKCA"][4B sampleRate][4B channels][4B bits=16]
+ *                       sampleRate=0 表示麦克风采集不可用（如无 RECORD_AUDIO 权限）
+ *    S_AUDIO=20: [1B type][4B len=N][N 字节原始 PCM（16-bit，按 S_AUDIO_CONFIG 的采样率/声道）]
+ *   音频复用视频 TCP 连接（不开独立音频端口），由 MicCapture 麦克风采集后进入会话队列，encodeLoop 按序发送。
+ *   触控独立 TCP 5557，见 TouchServer。
  *
- * 启动：命令行参数 1 = 视频端口（默认 5556），触控端口 = 视频端口 + 1，音频端口 = 视频端口 + 2。
+ * 启动：命令行参数 1 = 视频端口（默认 5556），触控端口 = 视频端口 + 1。
  */
 public final class Server {
     public static final int DEFAULT_PORT = 5556;
     private static final byte S_CONFIG = 16;
     private static final byte S_VIDEO = 17;
     private static final byte S_VOLUME = 18;
+    private static final byte S_AUDIO_CONFIG = 19;
+    private static final byte S_AUDIO = 20;
     private static final int MAGIC = 0x4A4B5331;
+    private static final int MIC_MAGIC = 0x4A4B4341; // "JKCA"
 
     private Server() {}
 
@@ -60,7 +68,6 @@ public final class Server {
                 + " device=" + Build.MANUFACTURER + " " + Build.MODEL);
 
         try { TouchServer.startAsync(port + 1); } catch (Throwable t) { log("touch start failed", t); }
-        try { AudioServer.startAsync(port + 2); } catch (Throwable t) { log("audio start failed", t); }
         try { serve(port); } catch (Throwable t) { log("fatal", t); }
     }
 
@@ -352,10 +359,18 @@ public final class Server {
     private static final int ENC_DISPLAY_CHANGED = 1;
     private static final int ENC_SOCKET_DEAD = 2;
 
-    private static final class Session {
+    private static final class Session implements MicCapture.Sink {
         final Socket socket;
         final OutputStream out;
         byte[] txBuf = new byte[64 * 1024];
+        final ArrayBlockingQueue<byte[]> audioQueue = new ArrayBlockingQueue<>(16);
+        MicCapture micCapture;
+        volatile int micState; // 0=starting, 1=ready, -1=failed
+        volatile int micRate, micCh;
+        volatile String micError = "";
+        boolean audioConfigSent;
+        int audioConfigRate = -2;
+        int audioConfigCh = -1;
         volatile boolean alive = true;
         volatile boolean displayChangePending;
         volatile int displayW, displayH, encW, encH, rotation, layerStack;
@@ -422,6 +437,8 @@ public final class Server {
             mirrorUsable = hasMirrorDisplayApi();
             applyDisplaySpec(getDisplaySpec());
             startDisplayWatcher();
+            micCapture = new MicCapture(this);
+            micCapture.start();
             while (alive) {
                 log("display " + displayW + "x" + displayH + " rotation=" + rotation + " layerStack=" + layerStack);
                 displayChangePending = false;
@@ -581,6 +598,59 @@ public final class Server {
             }
         }
 
+        @Override public void onMicReady(int rate, int channels) {
+            micRate = rate;
+            micCh = channels;
+            micState = 1;
+        }
+
+        @Override public void onMicFailed(String error) {
+            micError = error == null ? "" : error;
+            micState = -1;
+        }
+
+        @Override public void offerAudio(byte[] data, int len) {
+            if (!alive || len <= 0) return;
+            byte[] copy = new byte[len];
+            System.arraycopy(data, 0, copy, 0, len);
+            while (!audioQueue.offer(copy)) audioQueue.poll();
+        }
+
+        /** 在 encodeLoop 单线程内发送音频，复用同一个 txBuf/out，避免与视频包并发写 socket。 */
+        void pumpAudio() throws IOException {
+            int st = micState;
+            if (st == 1) {
+                if (!audioConfigSent || audioConfigRate != micRate || audioConfigCh != micCh) {
+                    byte[] h = new byte[16];
+                    putInt(h, 0, MIC_MAGIC);
+                    putInt(h, 4, micRate);
+                    putInt(h, 8, micCh);
+                    putInt(h, 12, 16);
+                    sendPacket(S_AUDIO_CONFIG, h, 0, h.length);
+                    audioConfigSent = true;
+                    audioConfigRate = micRate;
+                    audioConfigCh = micCh;
+                }
+                for (int i = 0; i < 4; i++) {
+                    byte[] chunk = audioQueue.poll();
+                    if (chunk == null) break;
+                    sendPacket(S_AUDIO, chunk, 0, chunk.length);
+                }
+            } else if (st == -1) {
+                if (!audioConfigSent || audioConfigRate != 0) {
+                    byte[] h = new byte[16];
+                    putInt(h, 0, MIC_MAGIC);
+                    putInt(h, 4, 0);
+                    putInt(h, 8, 0);
+                    putInt(h, 12, 16);
+                    sendPacket(S_AUDIO_CONFIG, h, 0, h.length);
+                    audioConfigSent = true;
+                    audioConfigRate = 0;
+                    audioConfigCh = 0;
+                }
+            }
+        }
+
         void sendConfig() throws IOException {
             // S_CONFIG: [4B magic][4B encW][4B encH][4B rotation][4B touchW][4B touchH]
             byte[] cfg = new byte[24];
@@ -604,6 +674,13 @@ public final class Server {
                     displayChangePending = false;
                     log("restart encoder for rotation/size change");
                     return ENC_DISPLAY_CHANGED;
+                }
+                try {
+                    pumpAudio();
+                } catch (IOException ioe) {
+                    log("send audio failed: " + describe(ioe));
+                    alive = false;
+                    return ENC_SOCKET_DEAD;
                 }
                 long volNow = System.nanoTime();
                 if (volNow - lastVolPollNs >= 250_000_000L) {
@@ -695,6 +772,8 @@ public final class Server {
 
         void closeQuietly() {
             alive = false;
+            if (micCapture != null) micCapture.stop();
+            audioQueue.clear();
             try { socket.close(); } catch (Throwable ignored) {}
             cleanupEncoder();
         }
