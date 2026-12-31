@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 简控 v0.2.0 一键构建脚本
+# 简控 v0.3.6 一键构建脚本
 # 依赖：JDK 17、Android SDK（android.jar + build-tools，含 aapt / apksigner / zipalign / lib/d8.jar）
 # 用法示例：
 #   JAVA_HOME=/path/to/jdk17 \
@@ -7,7 +7,7 @@
 #   BUILD_TOOLS=/path/to/build-tools/36.0.0 \
 #   KS=/path/to/your.keystore KS_PASS=xxx KEY_ALIAS=xxx KEY_PASS=xxx \
 #   ./scripts/build.sh
-# 不提供 KS 时构建未签名 APK（简控-v0.2.0-unsigned.apk，位于项目根目录）。
+# 不提供 KS 时构建未签名 APK（简控-v0.3.6-unsigned.apk，位于项目根目录）。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -37,9 +37,9 @@ echo "[2/5] R8 压缩服务端 -> client/assets/jkc_simple_server.dex..."
 mkdir -p client/assets
 cp "$OUT/r8s/classes.dex" client/assets/jkc_simple_server.dex
 
-echo "[3/5] 编译客户端源码..."
+echo "[3/5] 编译客户端源码（含 MIT 许可的 curve25519-elisabeth）..."
 "$JAVAC" -source 8 -target 8 -encoding UTF-8 -bootclasspath "$ANDROID_JAR" \
-  -d "$OUT/client_classes" $(find client/src -name '*.java')
+  -d "$OUT/client_classes" $(find client/src third_party/curve25519-elisabeth/src -name '*.java')
 
 echo "[4/5] R8 压缩客户端 -> classes.dex..."
 "$JAVA" -cp "$D8JAR" com.android.tools.r8.R8 --release --min-api 24 \
@@ -57,10 +57,10 @@ if [[ -n "${KS:-}" ]]; then
   "$APKSIGNER" sign --ks "$KS" --ks-pass "pass:${KS_PASS:?需要 KS_PASS}" \
     --key-pass "pass:${KEY_PASS:-$KS_PASS}" --ks-key-alias "${KEY_ALIAS:?需要 KEY_ALIAS}" \
     --min-sdk-version 24 --v1-signing-enabled false --v2-signing-enabled true \
-    --v3-signing-enabled true --out "$ROOT/简控-v0.2.0.apk" "$OUT/aligned.apk"
-  "$APKSIGNER" verify --verbose "$ROOT/简控-v0.2.0.apk"
-  echo "完成：$ROOT/简控-v0.2.0.apk"
+    --v3-signing-enabled true --out "$ROOT/简控-v0.3.6.apk" "$OUT/aligned.apk"
+  "$APKSIGNER" verify --verbose "$ROOT/简控-v0.3.6.apk"
+  echo "完成：$ROOT/简控-v0.3.6.apk"
 else
-  cp "$OUT/aligned.apk" "$ROOT/简控-v0.2.0-unsigned.apk"
-  echo "完成（未签名）：$ROOT/简控-v0.2.0-unsigned.apk"
+  cp "$OUT/aligned.apk" "$ROOT/简控-v0.3.6-unsigned.apk"
+  echo "完成（未签名）：$ROOT/简控-v0.3.6-unsigned.apk"
 fi

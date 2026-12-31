@@ -1,0 +1,28 @@
+简控 v0.3.2 静态 QA 报告
+
+APK: jkc-selfremote/简控-v0.3.2.apk
+大小: 148731 bytes
+SHA-256: 0fb7ea461de9d173bd79e7e2025d841a79d64ddc223ba8ed98458a73e29aa269
+
+[PASS 01] 包名 com.jkc.remote.simple（与 v0.2.0 / v0.3.0 / v0.3.1 相同，可覆盖安装）
+[PASS 02] versionCode=14 versionName=0.3.2（aapt dump badging）
+[PASS 03] minSdkVersion=24 targetSdkVersion=28 compileSdkVersion=36
+[PASS 04] 权限仅 android.permission.INTERNET（NsdManager 无需新增权限）
+[PASS 05] application label='简控'；图标资源未改动
+[PASS 06] APK 16 个文件，无 lib/ 目录、无 .so
+[PASS 07] APK 内 classes.dex（95068 bytes）SHA-256 == build/classes.dex（c6cebc8391945747bb448c011bb767996c1342ba28872ad5a4be062ae8ae5d4a）
+[PASS 08] APK 内 assets/jkc_simple_server.dex（18648 bytes）SHA-256 == client/assets/jkc_simple_server.dex（1b756e2d02c7ca9397762a6c7023a37643b54ae1ddb05941346745bc71954086，与 v0.3.0 相同）
+[PASS 09] 客户端 javac 编译 + R8 通过；服务端 javac 编译 + R8 通过
+[PASS 10] 验签通过 v2=true v3=true v1=false 1 signer；证书 SHA-256 与 v0.2.0/v0.3.0/v0.3.1 相同（6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9）
+[PASS 11] 客户端与服务端分别用 android-34 / android-35 / android-36 的 android.jar 全量编译通过（客户端 rc=0）
+[PASS 12] 修复小画面：新增 FitFrameLayout，在 onMeasure/onLayout 用当次真实 W×H 同步计算 ViewportFit.place 并设置 SurfaceView LayoutParams + 精确 layout；不再依赖 root.getWidth/Height 旧尺寸或全局布局监听
+[PASS 13] 代码审查：FitFrameLayout 读取 DisplayCutout safeInsetLeft/Top/Right/Bottom（API 28+，旧版为 0）；onApplyWindowInsets 返回 WindowInsets 不消费；面板 padding 同步加 cutL/cutT/cutR
+[PASS 14] 代码审查：ViewportFit.place 对安全区非法/重叠回退整屏；fit 仍等比不拉伸；触控使用 SurfaceView 实际尺寸映射不变
+[PASS 15] 修复重复配对：NsdManager 发现 _adb-tls-connect._tcp；配对成功自动发现并回填连接端口；启动时若已有保存 IP 自动 mDNS 找最新端口；扫描时并行合并 mDNS 结果并标 [无线调试 TLS]
+[PASS 16] 代码审查：mDNS auto 模式按 IP 匹配、只接受 IPv4、过滤回环；保存端口保留传统 5555 入口（未配对且旧端口=5555 时不自动改成 TLS 端口）；配对成功先清空原先端口再自动回填
+[PASS 17] 代码审查：jkc_tls_key.bin / jkc_adb_key.bin 分离与持久化逻辑未改动；覆盖安装保留密钥；onCreate 仅清理旧版 jkc_adbkey* 前缀
+[PASS 18] 代码审查：mDNS 失败/超时自动降级提示手动填端口，不崩溃；onDestroy 调用 stopMdnsDiscovery 清空队列
+[PASS 19] JVM 自检 38/38 通过（新增 4 项 ViewportFit.place：无挖孔居中、顶部挖孔 80px、横屏左侧挖孔 90px、非法重叠回退）；SPAKE2 512/512
+[PASS 20] 未真机实测：无真机/模拟器，FitFrameLayout 真机 SurfaceView 转屏、DisplayCutout 实际值、NsdManager 真机发现均需用户装机反馈
+
+结论：静态检查与 JVM/编译验证全部通过；待真机确认三项修复。

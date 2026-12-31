@@ -1,0 +1,50 @@
+简控 v0.3.3 静态质检报告（2026-12-31）
+======================================
+
+1. 版本与清单
+- package: com.jkc.remote.simple
+- versionCode=15, versionName=0.3.3
+- minSdk 24, targetSdk 28
+- 权限: android.permission.INTERNET, android.permission.CHANGE_WIFI_MULTICAST_STATE（普通权限，无运行时弹窗）
+
+2. 编译检查（javac -source 8 -target 8 -bootclasspath android.jar）
+- android-34: client rc=0, server rc=0
+- android-35: client rc=0, server rc=0
+- android-36: client rc=0, server rc=0
+- 仅 deprecation Note（MulticastSocket 等），无 error
+
+3. JVM 自检
+- JvmSelfTest: SUMMARY passed=43 failed=0
+  - 原有 38 项全部通过
+  - 新增 5 项 ViewportFit.fullPlace：
+    * 1080x2400 铺 1080x2336：cover，left<0、top=0、宽高>=屏幕、宽高比误差<0.002
+    * 2400x1080 铺 2336x1080：cover，left=0、top<0、宽高>=屏幕、宽高比误差<0.002
+    * 2400x1080 铺 1920x1080（16:9）：fitCenter {240,0,1920,1080}
+    * 1080x2400 铺 1080x1920（16:9）：fitCenter {0,240,1080,1920}
+    * 未连接（video 0x0）：铺满 {0,0,1080,2400}
+- SPAKE2 BoringSSL oracle 向量: 512/512
+
+4. APK 产物
+- 文件: 简控-v0.3.3.apk
+- 大小: 148731 字节
+- SHA-256: 242ca7643b41b68989270e32e50bc18ec8af2240e4d87e50d61db2bb7bf9ae53
+- classes.dex: 100388 字节, SHA-256 ae38268bcb53e6bbd13ed89a36cf090e320083c5bf6f704cafa24e0296e758d8
+- assets/jkc_simple_server.dex: 18648 字节, SHA-256 1b756e2d02c7ca9397762a6c7023a37643b54ae1ddb05941346745bc71954086（与 v0.3.0 相同，服务端未改）
+- APK 内文件: 16 个，无 lib/ 目录
+- aapt dump badging: versionCode='15' versionName='0.3.3'，权限 INTERNET + CHANGE_WIFI_MULTICAST_STATE
+- apksigner verify：v2/v3 通过；签名证书 SHA-256 6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9（与 v0.2.0–v0.3.2 相同）
+- 删除 build/、APK、assets/jkc_simple_server.dex 后干净重编，APK SHA-256 一致
+
+5. 代码审查要点
+- ViewportFit.fullPlace: 仅 rootW/rootH/videoW/videoH 均合法时计算；coverScale=max(W/vw,H/vh)，cropX/cropY<=0.06 用 ceil 尺寸 cover 居中（允许负 left/top），否则 fitCenter 居中；非法输入安全回退。
+- FitFrameLayout.rectFor 改为 ViewportFit.fullPlace(W,H,vw,vh)，不再传 cutout；updateCutout 仅更新 panel paddingTop 等面板避让；日志仍输出 rect/root/cut。
+- 原始 mDNS：线程 daemon；MulticastLock 在 finally release；socket 在 finally close；startMdnsDiscovery 先 stop 旧代（rawMdnsSeq++），旧线程按 seq 退出；UI 回调检查 destroyed && seq；解析器对 DNS 名字压缩指针有 guard=128 防环、rdend 越界即停；SRV/A 累积在局部 Map，只接受 `_adb-tls-connect._tcp` 服务名 SRV 与所有 A 记录，过滤 127.* 与非法端口。
+- 配对后自动连接：仅配对成功设置 autoConnectAfterPair=true；mDNS 回填后若 !connected&&!connecting&&!pairing 调用 startConnect() 并清标志；6 秒超时清标志；失败不会自动重连。
+- 无新增第三方库；APK 体积与 v0.3.2 相同但 classes.dex 由 95,068 增至 100,388 字节。
+
+6. 风险与未验证项（重要）
+- 当前环境无 Android 真机/模拟器，未做真机测试：
+  * 真实挖孔屏沉浸式全屏下 SurfaceView 铺满效果与触控映射；
+  * 部分 ROM 上 MulticastSocket 绑定 5353/组播、MulticastLock 获取是否成功（失败会退回临时端口 QU 模式，此时若目标 mDNS 不应答单播则仍依赖 NsdManager）；
+  * 目标机 adbd 对配对密钥的持久化与复用（部分 ROM 开关无线调试/重启会清配对，这是目标机行为）。
+- 如用户再次遇到反复配对，需要抓取 App 日志（长按顶部文字或侧边“拖动”3 秒）确认：是否有 `配对成功`、`raw mDNS found`、`自动发现无线调试连接端口`、`ADB 已连接（TLS 无线调试）`，以及目标机是否开启了“无线调试”且未取消配对。

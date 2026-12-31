@@ -1,0 +1,36 @@
+简控 v0.3.0 静态 QA 报告
+
+APK: jkc-selfremote/简控-v0.3.0.apk
+大小: 140539 bytes（v0.2.0 为 115963 bytes，+24576 bytes）
+SHA-256: 05c5626659c0be99d1bdf98b988b7a25287541cbcf9915fd5436117d5f846f81
+
+[PASS 01] 包名 com.jkc.remote.simple（与 v0.2.0 相同，可覆盖安装）
+[PASS 02] versionCode=12 versionName=0.3.0（aapt dump badging）
+[PASS 03] minSdkVersion=24 targetSdkVersion=28 compileSdkVersion=36
+[PASS 04] 权限仅 android.permission.INTERNET
+[PASS 05] application label='简控'；launcher activity=com.jkc.remote.simple.MainActivity
+[PASS 06] 图标资源沿用 v0.2.0（adaptive icon + 五档 webp + 透明前景），未改动
+[PASS 07] APK 16 个文件：AndroidManifest.xml、resources.arsc、assets/jkc_simple_server.dex、classes.dex、2 个 xml、10 个 webp；无 lib/ 目录、无 .so
+[PASS 08] APK 内 classes.dex SHA-256 == build/classes.dex（a57989c9fbef508db92bdebeae7413735cd8efb676a6b4d93ed1247f1456146e；83024 bytes）
+[PASS 09] APK 内 assets/jkc_simple_server.dex SHA-256 == client/assets/jkc_simple_server.dex（1b756e2d02c7ca9397762a6c7023a37643b54ae1ddb05941346745bc71954086；18648 bytes）
+[PASS 10] 客户端 javac 编译通过 + R8 压缩通过（build.sh 退出码 0）
+[PASS 11] 服务端 javac 编译通过 + R8 压缩通过
+[PASS 12] 验签通过：v1=false v2=true v3=true；签名证书 SHA-256 与 v0.2.0 相同（6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9）
+[PASS 13] 客户端与服务端分别用 android-34 / android-35 / android-36 的 android.jar 全量编译通过
+[PASS 14] classes.dex 包含 TLS exporter 反射字符串 android.net.ssl.SSLSockets / exportKeyingMaterial、adb-label、adb pairing_auth aes-128-gcm key、jiankong、jkc_tls_key.bin
+[PASS 15] server dex 包含 DisplayManager / createVirtualDisplay / SurfaceControl / createDisplay 字符串（双路径：DisplayManager 镜像优先，SurfaceControl 回退）
+[PASS 16] 代码审查：仅无线调试配对 key 落盘（jkc_tls_key.bin，PKCS#8 私钥），传统 5555 仍 generateEphemeral 不落盘
+[PASS 17] 代码审查：配对码不落盘；配对成功/失败/超时/错误码均有中文提示
+[PASS 18] 代码审查：TLS 连接先明文 CNXN 探测 → A_STLS 自动重试 → A_STLS(0x01000000) → TLS1.3 → 等 A_CNXN；TLS 下忽略 A_AUTH
+[PASS 19] 代码审查：自签 X.509 证书 SPKI 内为 PKCS#1 RSAPublicKey（修复了二次包装导致 SUN 解析失败的 Bug）
+[PASS 20] 代码审查：loadTlsKey 不依赖 RSAPrivateCrtKey，直接解析 PKCS#8 取 modulus/publicExponent
+[PASS 21] 代码审查：ViewportFit.fit 等比 fitCenter，不拉伸；SurfaceView 仅改 LayoutParams 宽高 + Gravity.CENTER；触控按 SurfaceView 实际宽高映射
+[PASS 22] 代码审查：长按日志缓冲最多 60 条、弹窗 3 秒自动隐藏；长按 550ms 触发，拖动 slop 取消，UP 在 longFired 后不触发点击
+[PASS 23] 代码审查：日志触发点=顶部状态文字（未连接时）、侧边「拖动」手柄、隐藏后「按键」标签
+[PASS 24] 代码审查：无音频/码率调节 UI/帧缓冲/追帧等未点名功能；无新增权限/组件
+[PASS 25] SPAKE2 oracle 向量 512/512 通过（见 selftest 报告）
+[PASS 26] JVM 端到端自检 29/29 通过（见 selftest 报告）
+[PASS 27] Android 14/15 源码核对：Android 15 已删除 SurfaceControl 静态虚拟显示方法；服务端已改用 DisplayManager.createVirtualDisplay（Android 14/15/16 源码均存在）
+[NOTE 01] 未在 Android 14/15 真机/模拟器实测（构建环境无 KVM、无 emulator/system-images）
+[NOTE 02] 华为等厂商 ROM 上 DisplayManager 镜像路径是否放行 shell 权限、编码器差异需真机确认；失败信息会进入长按日志弹窗
+[NOTE 03] 未发布 GitHub（本轮未要求）；v0.2.0 发布包与仓库未改动

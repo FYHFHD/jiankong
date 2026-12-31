@@ -1,0 +1,32 @@
+API 34 server_rc=0 client_rc=0
+API 35 server_rc=0 client_rc=0
+API 36 server_rc=0 client_rc=0
+package: name='com.jkc.remote.simple' versionCode='17' versionName='0.3.5' platformBuildVersionName='16' platformBuildVersionCode='36' compileSdkVersion='36' compileSdkVersionCodename='16'
+sdkVersion:'24'
+targetSdkVersion:'28'
+uses-permission: name='android.permission.INTERNET'
+application-label:'简控'
+application-icon-160:'res/mipmap-anydpi-v26/ic_launcher.xml'
+application-icon-240:'res/mipmap-anydpi-v26/ic_launcher.xml'
+application-icon-320:'res/mipmap-anydpi-v26/ic_launcher.xml'
+Signer #1 certificate DN: CN=JKC Mod, O=OpenSource, C=CN
+Signer #1 certificate SHA-256 digest: 6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9
+Signer #1 certificate SHA-1 digest: a8509da0f7ebc5d432ddb36099fcd8cb8d1b0561
+Signer #1 certificate MD5 digest: b3e02f74d40dd85b3fc9f9f99cef3e41
+    98204  1980-01-01 07:30   classes.dex
+---------                     -------
+   195752                     16 files
+--- hashes
+a5ba08f5330622cfe2db397073a017e5a04659649480aec54c22752f42d1d3e3  简控-v0.3.5.apk
+ea74fd167e10009672e61993c14fd315f72734abf4a63869012206e43a80f0a4  build/classes.dex
+176eb7917ac9cb12c28d18d06cd296694f26bfc854e3721a35882e905eb2d7d3  client/assets/jkc_simple_server.dex
+--- dex strings
+ jiankong@android
+jkc_adb_key_v2.bin
+ v0.3.5 
+ v0.3.5
+CBR-60M-high-60fps
+CBR-8M-baseline-60fps
+CBR-8M-default-30fps
+CBR-8M-essential-60fps
+CBR-8M-high-60fps

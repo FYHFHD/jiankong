@@ -1,16 +1,23 @@
 package com.jkc.remote.simple;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.text.format.DateFormat;
 import android.util.Log;
+import android.view.DisplayCutout;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -20,6 +27,9 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -41,6 +51,7 @@ import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.net.Socket;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -55,12 +66,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 简控客户端 v0.2.0：连接 + 显示 + 触控 + 侧边可拖动三大金刚键（可隐藏）+ 跟随目标横竖屏 + 局域网 ADB 扫描。
+ * 简控客户端 v0.3.3：连接 + 显示 + 触控 + 侧边可拖动三大金刚键 + 跟随目标横竖屏 + 局域网 ADB 扫描
+ * + Android 11+ 无线调试随机端口配对（TLS/SPAKE2）+ 智能全屏等比适配（不拉伸）+ 长按日志弹窗（约 3 秒）。
  *
- * 每次连接使用临时 RSA 密钥，目标机每次弹一次授权（不落盘、无持久化代码）。
- * 扫描只做一件事：扫同一 Wi-Fi 网段的 5555 端口，列出可连接的 IP:端口，点一下填入输入框。
- * 码率保持之前的极简策略：优先不写码率由系统编码器自动决定；ROM 强制要求时才由服务端使用 8M 兜底。
- * 没有：码率调节 UI、帧缓冲/VSYNC 队列、丢帧追帧、按需同步、统计面板、扫描历史、音频、旋转重建、硬件解码器筛选。
+ * 传统 5555：使用 App 私有目录持久化的 ADB 密钥 jkc_adb_key_v2.bin（标准 user@host 注释 + 手工 PKCS#1 SHA1 签名），
+ * 目标机首次勾选“始终允许”并点“允许”后免重复授权；存活连接直接复用，不再重新认证。
+ * Android 11+ 无线调试：填“使用配对码配对设备”的配对端口和 6 位配对码点“配对”，
+ * 之后再填无线调试主页面的连接端口点“连接”；配对密钥保存在 App 私有目录，配对一次即可。
+ * v0.3.2：FitFrameLayout 在每次测量/布局同步等比适配并避开挖孔安全区；mDNS 自动发现无线调试连接端口，配对一次后续直接连。
  */
 public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final String TAG = "JkcSimple";
@@ -77,31 +90,59 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final String REMOTE_DEX = "/data/local/tmp/jkc_simple_server.dex";
     private static final String ASSET_DEX = "jkc_simple_server.dex";
     private static final String UI_PREFS = "jkc_simple_ui";
+    private static final String TLS_KEY_FILE = "jkc_tls_key.bin";
+    private static final String PLAIN_KEY_FILE = "jkc_adb_key_v2.bin";
+    private static final String LEGACY_PLAIN_KEY_FILE = "jkc_adb_key.bin";
+    private static final int LOG_MAX = 60;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private FrameLayout root;
+    private FitFrameLayout root;
     private SurfaceView surfaceView;
     private LinearLayout panel;
     private LinearLayout navBar;
     private TextView navShowBtn;
-    private EditText ipEdit, portEdit;
-    private Button connectBtn;
+    private EditText ipEdit, portEdit, pairPortEdit, pairCodeEdit;
+    private Button connectBtn, pairBtn;
     private Button scanBtn;
     private TextView scanStatus;
     private LinearLayout scanResults;
     private TextView statusText;
+    private TextView logPopup;
     private FrameLayout.LayoutParams navLp, navShowLp;
+    private final ArrayDeque<String> logLines = new ArrayDeque<String>();
+    private final Runnable hideLogRunnable = new Runnable() {
+        @Override public void run() { if (logPopup != null) logPopup.setVisibility(View.GONE); }
+    };
     private boolean navPlaced, navShowPlaced;
     private volatile boolean scanning;
     private volatile int scanGen;
+    // mDNS：自动发现 Android 11+ 无线调试当前的随机连接端口（配对一次后免重复配对/免手填端口）
+    private NsdManager nsdManager;
+    private NsdManager.DiscoveryListener nsdListener;
+    private boolean nsdResolving;
+    private final ArrayDeque<MdnsPending> nsdResolveQueue = new ArrayDeque<MdnsPending>();
+    private final List<String> mdnsFound = Collections.synchronizedList(new ArrayList<String>());
+    private final Set<String> scanShown = new HashSet<String>();
+    private static final String NSD_TLS_CONNECT = "_adb-tls-connect._tcp";
+    private boolean autoConnectAfterPair;
+
+    private static final class MdnsPending {
+        final NsdServiceInfo info; final boolean auto; final String wantHost; final int gen;
+        MdnsPending(NsdServiceInfo info, boolean auto, String wantHost, int gen) {
+            this.info = info; this.auto = auto; this.wantHost = wantHost; this.gen = gen;
+        }
+    }
 
     private volatile boolean surfaceReady;
     private volatile boolean connected;
     private volatile boolean connecting;
+    private volatile boolean pairing;
     private volatile boolean destroyed;
     private volatile int videoW, videoH;
 
     private volatile SelfAdb adb;
+    private volatile String activeAdbHost = "";
+    private volatile int activeAdbPort = 0;
     private volatile SelfAdb.Stream serverLogStream;
     private volatile Socket videoSocket;
     private volatile Socket touchSocket;
@@ -116,22 +157,32 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        // 旧版持久化的 ADB 密钥文件已不再使用，升级后顺手清掉，避免旧私钥留在磁盘上。
-        File dir = getFilesDir();
-        String[] old = dir.list();
-        if (old != null) {
-            for (String n : old) {
-                if (n.startsWith("jkc_adbkey")) new File(dir, n).delete();
-            }
-        }
+        applyImmersiveFullscreen();
         buildUi();
         // 上次连过的 IP/端口直接回填，下次不用重新输入。
         SharedPreferences sp = getSharedPreferences(UI_PREFS, MODE_PRIVATE);
         String lastIp = sp.getString("ip", "");
         String lastPort = sp.getString("port", "");
+        String lastPairPort = sp.getString("pairport", "");
         if (lastIp.length() > 0) ipEdit.setText(lastIp);
         if (lastPort.length() > 0) portEdit.setText(lastPort);
+        if (lastPairPort.length() > 0) pairPortEdit.setText(lastPairPort);
+        logEvent("简控 v0.3.6 启动：控制端 Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
+        File legacyPlainKey = new File(getFilesDir(), LEGACY_PLAIN_KEY_FILE);
+        if (legacyPlainKey.exists() && legacyPlainKey.delete()) {
+            logEvent("已清理旧版 5555 密钥文件（v2 起统一用标准 ADB 签名）");
+        }
+        File plainKey = new File(getFilesDir(), PLAIN_KEY_FILE);
+        if (plainKey.exists() && plainKey.length() > 0) {
+            logEvent("已保存 5555 授权密钥 v2（" + plainKey.length() + " 字节）：复用同一密钥并把目标机授权有效期设为不过期");
+        } else {
+            logEvent("5555 将生成新的标准格式授权密钥 v2：首次连接弹窗时勾选“始终允许”并点确定，只需这一次");
+        }
+        File tlsKey = new File(getFilesDir(), TLS_KEY_FILE);
+        if (tlsKey.exists() && tlsKey.length() > 0) logEvent("已保存无线调试配对密钥（" + tlsKey.length() + " 字节）：无需重新配对，直接填连接端口点连接");
+        else logEvent("无线调试（随机端口）尚未配对：仅用 5555 端口时无需配对，直接点连接即可");
         setContentView(root);
+        applyImmersiveFullscreen();
         // 横竖屏切换后把悬浮按键条/小标签拉回屏幕内，避免跑出边界。
         root.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
             @Override public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
@@ -140,6 +191,53 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 if (navShowPlaced && navShowBtn.getVisibility() == View.VISIBLE) applyPos(navShowBtn, navShowLp, navShowLp.leftMargin, navShowLp.topMargin);
             }
         });
+        // v0.3.2：画面适配完全由 FitFrameLayout 在每次 onMeasure/onLayout 里同步计算，不再依赖全局布局回调时序。
+        // 启动后自动用 mDNS 找一次上次设备的无线调试连接端口（端口随机变化也能自动回填，无需重新配对）。
+        if (lastIp.length() > 0 && !"5555".equals(lastPort)) {
+            final String autoHost = lastIp;
+            ui.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (!destroyed && scanGen == 0 && autoHost.equals(ipEdit.getText().toString().trim())) {
+                        startMdnsDiscovery(true, autoHost, scanGen);
+                    }
+                }
+            }, 350);
+        }
+    }
+
+    /** 沉浸式全屏：隐藏控制端自己的状态栏/导航栏，让画面铺满整块屏幕（从边缘滑动可临时唤出系统栏）。 */
+    private void applyImmersiveFullscreen() {
+        try {
+            Window w = getWindow();
+            if (w == null) return;
+            View decor = w.getDecorView();
+            decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+            if (Build.VERSION.SDK_INT >= 28) {
+                WindowManager.LayoutParams lp = w.getAttributes();
+                if (lp.layoutInDisplayCutoutMode != WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES) {
+                    lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                    w.setAttributes(lp);
+                }
+            }
+        } catch (Throwable t) { Log.w(TAG, "immersive fullscreen failed", t); }
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) applyImmersiveFullscreen();
+    }
+
+    @Override public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // 转屏后 root 尺寸会异步变化：立刻排一次，并在 80/220/500ms 再补算，避免用旧尺寸算出小画面。
+        applyImmersiveFullscreen();
+        scheduleSurfaceLayout();
+        ui.postDelayed(new Runnable() { @Override public void run() { applyImmersiveFullscreen(); } }, 400);
     }
 
     private int dp(int v) {
@@ -147,8 +245,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void buildUi() {
-        root = new FrameLayout(this);
-        root.setBackgroundColor(Color.BLACK);
+        root = new FitFrameLayout(this);
 
         surfaceView = new SurfaceView(this);
         root.addView(surfaceView, new FrameLayout.LayoutParams(
@@ -170,7 +267,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         statusText = new TextView(this);
         statusText.setTextColor(Color.WHITE);
         statusText.setTextSize(13);
-        statusText.setText("简控 v0.2.0：连接 + 显示 + 触控\n每次连接在目标机点“允许”；跟随目标横竖屏；侧边按键条可拖动");
+        statusText.setText("简控 v0.3.6：连接 + 显示 + 触控\n"
+                + "Android 11+ 无线调试：填配对端口+6位配对码点“配对”（只需一次）；连接端口会自动发现/回填，也可点“扫描 ADB 设备”\n"
+                + "长按此处看日志（约3秒）；传统 5555 首次勾选“一律允许/始终允许”并点“允许”后免重复授权");
+        statusText.setLongClickable(true);
+        statusText.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View v) {
+                showLogPopup();
+                return true;
+            }
+        });
         panel.addView(statusText);
 
         LinearLayout row = new LinearLayout(this);
@@ -204,6 +310,36 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         panel.addView(row);
 
+        // Android 11+ 无线调试配对：目标机“使用配对码配对设备”弹窗里的随机端口 + 6 位配对码。
+        LinearLayout pairRow = new LinearLayout(this);
+        pairRow.setOrientation(LinearLayout.HORIZONTAL);
+        pairRow.setPadding(0, dp(4), 0, 0);
+
+        pairPortEdit = new EditText(this);
+        pairPortEdit.setHint("配对端口");
+        pairPortEdit.setTextColor(Color.WHITE);
+        pairPortEdit.setHintTextColor(0xFF888888);
+        pairPortEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
+        pairPortEdit.setSingleLine(true);
+        pairRow.addView(pairPortEdit, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        pairCodeEdit = new EditText(this);
+        pairCodeEdit.setHint("配对码(6位)");
+        pairCodeEdit.setTextColor(Color.WHITE);
+        pairCodeEdit.setHintTextColor(0xFF888888);
+        pairCodeEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
+        pairCodeEdit.setSingleLine(true);
+        pairRow.addView(pairCodeEdit, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        pairBtn = new Button(this);
+        pairBtn.setText("配对");
+        pairBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { startPair(); }
+        });
+        pairRow.addView(pairBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        panel.addView(pairRow);
+
         // 扫描同一 Wi-Fi 网段的 ADB 设备（5555 端口）；点结果一键填入 IP 和端口。
         LinearLayout scanRow = new LinearLayout(this);
         scanRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -218,7 +354,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         scanRow.addView(scanBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         scanStatus = new TextView(this);
-        scanStatus.setText("同一 Wi-Fi 扫描 5555 端口");
+        scanStatus.setText("同一 Wi-Fi 扫描 5555 端口（随机端口请手动填配对/连接端口）");
         scanStatus.setTextColor(0xFFBBBBBB);
         scanStatus.setTextSize(12);
         scanStatus.setPadding(dp(8), 0, 0, 0);
@@ -245,7 +381,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         TextView dragHandle = makeNavButton("拖动");
         dragHandle.setTextSize(12);
         dragHandle.setPadding(0, dp(7), 0, dp(7));
-        bindDrag(dragHandle, navBar, navLp, null, "navx", "navy");
+        bindDrag(dragHandle, navBar, navLp, null, "navx", "navy", new Runnable() {
+            @Override public void run() { showLogPopup(); }
+        });
         navBar.addView(dragHandle, new LinearLayout.LayoutParams(dp(56), ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView backKey = makeNavButton("返回");
@@ -280,7 +418,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         root.addView(navShowBtn, navShowLp);
         bindDrag(navShowBtn, navShowBtn, navShowLp, new Runnable() {
             @Override public void run() { showNavBarOnUi(true); }
-        }, "btnx", "btny");
+        }, "btnx", "btny", new Runnable() {
+            @Override public void run() { showLogPopup(); }
+        });
+
+        // 长按日志弹窗：顶部状态区/连接后的“按键”“拖动”处均可触发，显示约 3 秒自动消失。
+        logPopup = new TextView(this);
+        logPopup.setTextColor(Color.WHITE);
+        logPopup.setTextSize(11);
+        logPopup.setPadding(dp(10), dp(8), dp(10), dp(8));
+        logPopup.setBackgroundColor(0xEE000000);
+        logPopup.setVisibility(View.GONE);
+        logPopup.setClickable(false);
+        logPopup.setFocusable(false);
+        logPopup.setMaxLines(20);
+        FrameLayout.LayoutParams logLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        logLp.setMargins(dp(10), dp(10), dp(10), dp(10));
+        root.addView(logPopup, logLp);
     }
 
     private TextView makeNavButton(String label) {
@@ -304,15 +459,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         });
     }
 
-    /** 把悬浮条或小标签拖到任意位置：拖动移动并记住位置，轻点（仅小标签）触发 onClick。 */
+    /** 把悬浮条或小标签拖到任意位置：拖动移动并记住位置，轻点（仅小标签）触发 onClick，长按触发日志弹窗。 */
     private void bindDrag(final View touchView, final View moveView, final FrameLayout.LayoutParams moveLp,
-                          final Runnable onClick, final String kx, final String ky) {
+                          final Runnable onClick, final String kx, final String ky, final Runnable onLongPress) {
         final int slop = ViewConfiguration.get(this).getScaledTouchSlop();
         touchView.setClickable(true);
         touchView.setOnTouchListener(new View.OnTouchListener() {
             float downRawX, downRawY;
             int startX, startY;
-            boolean moved;
+            boolean moved, longFired;
+            Runnable pendingLong;
 
             @Override public boolean onTouch(View v, MotionEvent e) {
                 switch (e.getActionMasked()) {
@@ -322,15 +478,34 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         startX = moveLp.leftMargin;
                         startY = moveLp.topMargin;
                         moved = false;
+                        longFired = false;
+                        if (pendingLong != null) v.removeCallbacks(pendingLong);
+                        if (onLongPress != null) {
+                            final View vv = v;
+                            pendingLong = new Runnable() {
+                                @Override public void run() {
+                                    if (!moved) {
+                                        longFired = true;
+                                        onLongPress.run();
+                                    }
+                                }
+                            };
+                            vv.postDelayed(pendingLong, 550L);
+                        }
                         return true;
                     case MotionEvent.ACTION_MOVE: {
                         int dx = (int) (e.getRawX() - downRawX);
                         int dy = (int) (e.getRawY() - downRawY);
-                        if (!moved && (Math.abs(dx) > slop || Math.abs(dy) > slop)) moved = true;
+                        if (!moved && (Math.abs(dx) > slop || Math.abs(dy) > slop)) {
+                            moved = true;
+                            if (pendingLong != null) v.removeCallbacks(pendingLong);
+                        }
                         if (moved) applyPos(moveView, moveLp, startX + dx, startY + dy);
                         return true;
                     }
                     case MotionEvent.ACTION_UP:
+                        if (pendingLong != null) v.removeCallbacks(pendingLong);
+                        if (longFired) return true;
                         if (moved) {
                             getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit()
                                     .putInt(kx, moveLp.leftMargin).putInt(ky, moveLp.topMargin).apply();
@@ -339,6 +514,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         }
                         return true;
                     case MotionEvent.ACTION_CANCEL:
+                        if (pendingLong != null) v.removeCallbacks(pendingLong);
                         return true;
                 }
                 return false;
@@ -356,6 +532,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         lp.leftMargin = x;
         lp.topMargin = y;
         v.setLayoutParams(lp);
+    }
+
+    /** 请求重新测量/布局；FitFrameLayout 会在每次 onMeasure/onLayout 用当前真实尺寸同步重算，不再依赖延迟回调抢时序。 */
+    private void scheduleSurfaceLayout() {
+        if (!destroyed && root != null) root.requestLayout();
     }
 
     /** 第一次显示时恢复上次拖动位置，没有记录就放在屏幕右侧居中（侧边更适配游戏）。 */
@@ -439,16 +620,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private void startScan() {
         if (scanning || connecting) return;
         final List<String> hosts = collectScanTargets();
+        final int gen = ++scanGen;
+        stopMdnsDiscovery();
+        synchronized (mdnsFound) { mdnsFound.clear(); }
+        scanShown.clear();
         scanResults.removeAllViews();
+        // 并行启动 mDNS：无线调试（Android 11+）的随机连接端口只能靠 _adb-tls-connect._tcp. 发现
+        startMdnsDiscovery(false, null, gen);
         if (hosts.isEmpty()) {
-            scanStatus.setText("未找到局域网 IPv4，请先连接 Wi-Fi");
+            scanStatus.setText("未找到局域网 IPv4，正在通过 mDNS 查找无线调试…");
             return;
         }
-        final int gen = ++scanGen;
         scanning = true;
         scanBtn.setEnabled(false);
         scanBtn.setText("扫描中…");
-        scanStatus.setText("扫描 " + hosts.size() + " 个地址的 5555 端口…");
+        scanStatus.setText("扫描 " + hosts.size() + " 个地址的 5555 端口，并查找无线调试 mDNS…");
         new Thread(new Runnable() {
             @Override public void run() { doScan(hosts, gen); }
         }, "jkc-simple-scan").start();
@@ -495,23 +681,29 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 scanBtn.setEnabled(true);
                 scanBtn.setText("扫描 ADB 设备");
                 scanResults.removeAllViews();
-                if (list.isEmpty()) {
-                    scanStatus.setText("扫了 " + total + " 个地址，未发现 5555 端口设备");
+                scanShown.clear();
+                List<String> all = new ArrayList<String>(list);
+                List<String> mdns = snapshotMdnsFound();
+                for (String ep : mdns) if (!all.contains(ep)) all.add(ep);
+                if (all.isEmpty()) {
+                    scanStatus.setText("扫了 " + total + " 个地址，未发现 5555 端口；mDNS 仍在查找无线调试…");
                     return;
                 }
-                scanStatus.setText("发现 " + list.size() + " 个，点一下填入 IP 和端口");
-                for (String ep : list) addScanResult(ep);
+                scanStatus.setText("发现 " + all.size() + " 个，点一下填入 IP 和端口" + (mdns.isEmpty() ? "" : "（含无线调试）"));
+                for (String ep : all) addScanResult(ep, mdns.contains(ep));
             }
         });
     }
 
     /** 列表项显示“IP:端口”，点一下把 IP 和端口分别填进上面两个输入框，再点“连接”即可。 */
-    private void addScanResult(final String endpoint) {
+    private void addScanResult(final String endpoint, boolean wireless) {
+        if (endpoint == null || endpoint.lastIndexOf(':') <= 0) return;
+        if (!scanShown.add(endpoint)) return;
         int colon = endpoint.lastIndexOf(':');
         final String host = endpoint.substring(0, colon);
         final String port = endpoint.substring(colon + 1);
         TextView t = new TextView(this);
-        t.setText(endpoint);
+        t.setText(wireless ? (endpoint + "  [无线调试 TLS]") : endpoint);
         t.setTextColor(Color.WHITE);
         t.setTextSize(15);
         t.setGravity(Gravity.CENTER_VERTICAL);
@@ -522,7 +714,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             @Override public void onClick(View v) {
                 ipEdit.setText(host);
                 portEdit.setText(port);
-                scanStatus.setText("已填入 " + endpoint + "，点“连接”");
+                getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit()
+                        .putString("ip", host).putString("port", port).apply();
+                scanStatus.setText("已填入 " + endpoint + (wireless ? "（无线调试）" : "") + "，点“连接”");
             }
         });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -530,6 +724,206 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         lp.topMargin = dp(4);
         scanResults.addView(t, lp);
     }
+
+    // ---------------- mDNS 自动发现无线调试连接端口（_adb-tls-connect._tcp.） ----------------
+
+    private List<String> snapshotMdnsFound() {
+        synchronized (mdnsFound) { return new ArrayList<String>(mdnsFound); }
+    }
+
+    /**
+     * 启动 mDNS 查找 Android 11+ 无线调试的连接服务。auto=true 表示静默自动回填（启动/配对成功后）：
+     * 只匹配 wantHost 或当前 IP 框里的设备；auto=false 表示用户点了“扫描”，全部列到结果里。
+     */
+    private void startMdnsDiscovery(final boolean auto, final String wantHost, final int gen) {
+        if (destroyed) return;
+        stopMdnsDiscovery();
+        try {
+            if (nsdManager == null) nsdManager = (NsdManager) getSystemService(Context.NSD_SERVICE);
+            if (nsdManager == null) {
+                logEvent("本机 NsdManager 不可用，无法自动发现无线调试端口，请手动填连接端口");
+                return;
+            }
+            final NsdManager.DiscoveryListener dl = new NsdManager.DiscoveryListener() {
+                @Override public void onDiscoveryStarted(String serviceType) {
+                    logEvent("mDNS 开始查找无线调试端口 " + serviceType);
+                }
+                @Override public void onServiceFound(NsdServiceInfo info) {
+                    enqueueMdnsResolve(info, auto, wantHost, gen);
+                }
+                @Override public void onServiceLost(NsdServiceInfo info) {}
+                @Override public void onDiscoveryStopped(String serviceType) {}
+                @Override public void onStartDiscoveryFailed(String serviceType, int errorCode) {
+                    Log.w(TAG, "mDNS start failed: " + errorCode);
+                    logEvent("mDNS 启动失败（" + errorCode + "）");
+                    if (!auto) ui.post(new Runnable() { @Override public void run() {
+                        if (scanStatus != null) scanStatus.setText("mDNS 自动发现不可用（" + errorCode + "），请手动填端口");
+                    }});
+                }
+                @Override public void onStopDiscoveryFailed(String serviceType, int errorCode) {}
+            };
+            nsdListener = dl;
+            // 先停掉旧发现后等一小会儿再启动，避免 NsdManager 报“已有发现在进行中”
+            ui.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (nsdListener != dl || destroyed || nsdManager == null) return;
+                    try {
+                        nsdManager.discoverServices(NSD_TLS_CONNECT, NsdManager.PROTOCOL_DNS_SD, dl);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "mDNS discover exception", t);
+                        logEvent("mDNS 不可用：" + oneLine(String.valueOf(t.getMessage())));
+                    }
+                }
+            }, 120L);
+            ui.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (nsdListener != dl) return;
+                    stopMdnsDiscovery();
+                    if (auto) autoConnectAfterPair = false;
+                    if (auto && !destroyed && statusText != null && !connected && !connecting && !pairing) {
+                        String cur = statusText.getText() == null ? "" : statusText.getText().toString();
+                        if (cur.contains("正在") || cur.contains("查找")) {
+                            statusText.setText("已保存配对密钥；若未自动发现端口，请填目标机“无线调试”主页面的连接端口再点“连接”（无需重新配对）");
+                        }
+                    } else if (!auto && !destroyed && scanStatus != null && !scanning) {
+                        String cur = scanStatus.getText() == null ? "" : scanStatus.getText().toString();
+                        if (cur.contains("仍在查找")) scanStatus.setText("未发现无线调试设备；可手动填目标 IP 和端口");
+                    }
+                }
+            }, auto ? 6000L : 9000L);
+        } catch (Throwable t) {
+            Log.w(TAG, "mDNS start failed", t);
+            logEvent("mDNS 不可用：" + oneLine(String.valueOf(t.getMessage())));
+            if (!auto) ui.post(new Runnable() { @Override public void run() {
+                if (scanStatus != null) scanStatus.setText("mDNS 自动发现不可用，请手动填无线调试连接端口");
+            }});
+        }
+    }
+
+    private void stopMdnsDiscovery() {
+        final NsdManager.DiscoveryListener dl = nsdListener;
+        nsdListener = null;
+        if (dl != null && nsdManager != null) {
+            try { nsdManager.stopServiceDiscovery(dl); } catch (Throwable ignored) {}
+        }
+        synchronized (nsdResolveQueue) {
+            nsdResolveQueue.clear();
+            nsdResolving = false;
+        }
+    }
+
+    private void enqueueMdnsResolve(NsdServiceInfo info, boolean auto, String wantHost, int gen) {
+        if (info == null) return;
+        boolean start = false;
+        synchronized (nsdResolveQueue) {
+            if (nsdResolveQueue.size() >= 12) return;
+            nsdResolveQueue.add(new MdnsPending(info, auto, wantHost, gen));
+            if (!nsdResolving) { nsdResolving = true; start = true; }
+        }
+        if (start) ui.post(new Runnable() { @Override public void run() { resolveNextMdns(); } });
+    }
+
+    private void resolveNextMdns() {
+        final MdnsPending p;
+        synchronized (nsdResolveQueue) {
+            p = nsdResolveQueue.poll();
+            if (p == null) { nsdResolving = false; return; }
+        }
+        if (nsdManager == null || destroyed) {
+            synchronized (nsdResolveQueue) { nsdResolving = false; }
+            return;
+        }
+        try {
+            nsdManager.resolveService(p.info, new NsdManager.ResolveListener() {
+                @Override public void onResolveFailed(NsdServiceInfo serviceInfo, int errorCode) {
+                    Log.w(TAG, "mDNS resolve failed: " + errorCode);
+                    ui.post(new Runnable() { @Override public void run() { resolveNextMdns(); } });
+                }
+                @Override public void onServiceResolved(final NsdServiceInfo serviceInfo) {
+                    ui.post(new Runnable() { @Override public void run() {
+                        handleMdnsResolved(serviceInfo, p.auto, p.wantHost, p.gen);
+                        resolveNextMdns();
+                    }});
+                }
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "mDNS resolve exception", t);
+            ui.post(new Runnable() { @Override public void run() { resolveNextMdns(); } });
+        }
+    }
+
+    /** 只在 UI 线程调用。过滤 IPv6/回环，只取 IPv4 地址。 */
+    private void handleMdnsResolved(NsdServiceInfo info, boolean auto, String wantHost, int gen) {
+        if (destroyed || info == null) return;
+        int port = info.getPort();
+        if (port <= 0 || port > 65535) return;
+        String host = null;
+        try {
+            InetAddress addr = info.getHost();
+            if (addr instanceof Inet4Address) {
+                host = addr.getHostAddress();
+            } else if (addr != null) {
+                byte[] ab = addr.getAddress();
+                if (ab != null && ab.length == 4) host = InetAddress.getByAddress(ab).getHostAddress();
+            }
+        } catch (Throwable ignored) {}
+        String serviceName = info.getServiceName() == null ? "" : info.getServiceName();
+        reportMdnsEndpoint(host, port, serviceName, auto, wantHost, gen);
+    }
+
+    /** 只在 UI 线程调用：NsdManager 与原始 mDNS 两条路发现的无线调试端点都汇总到这里。 */
+    private void reportMdnsEndpoint(String host, int port, String serviceName,
+                                    boolean auto, String wantHost, int gen) {
+        if (destroyed) return;
+        if (port <= 0 || port > 65535) return;
+        if (host == null || host.length() == 0 || host.startsWith("127.")) return;
+        final String endpoint = host + ":" + port;
+
+        if (auto) {
+            if (wantHost != null && wantHost.length() > 0 && !wantHost.equals(host)) return;
+            String currentIp = ipEdit == null ? "" : ipEdit.getText().toString().trim();
+            if (currentIp.length() > 0 && !currentIp.equals(host)) return;
+            String oldPort = portEdit == null ? "" : portEdit.getText().toString().trim();
+            String newPort = String.valueOf(port);
+            // 未配对、且用户存的是传统 5555 入口时不要自动改成需要配对的 TLS 端口
+            if ("5555".equals(oldPort) && new File(getFilesDir(), TLS_KEY_FILE).length() <= 0) return;
+            if (portEdit != null && !oldPort.equals(newPort)) {
+                portEdit.setText(newPort);
+                if (ipEdit != null && ipEdit.getText().toString().trim().length() == 0) ipEdit.setText(host);
+                getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit()
+                        .putString("ip", host).putString("port", newPort).apply();
+                logEvent("自动发现无线调试连接端口 " + endpoint + "（已保存配对密钥，无需重新配对）");
+            } else if (!endpoint.equals(lastMdnsLogged)) {
+                logEvent("mDNS 已确认无线调试连接端口 " + endpoint);
+            }
+            lastMdnsLogged = endpoint;
+            if (statusText != null && !connected && !connecting && !pairing) {
+                statusText.setText("已自动发现无线调试连接端口 " + host + ":" + port
+                        + "\n已保存配对密钥，无需重新配对，直接点“连接”");
+            }
+            if (autoConnectAfterPair && !connected && !connecting && !pairing) {
+                autoConnectAfterPair = false;
+                logEvent("配对后自动连接已发现的无线调试端口 " + endpoint);
+                startConnect();
+            }
+            return;
+        }
+
+        if (gen != scanGen) return;
+        boolean isNew = false;
+        synchronized (mdnsFound) {
+            if (!mdnsFound.contains(endpoint)) { mdnsFound.add(endpoint); isNew = true; }
+        }
+        if (!isNew) return;
+        logEvent("mDNS 发现无线调试 " + endpoint + (serviceName.length() > 0 ? " (" + serviceName + ")" : ""));
+        // TCP 扫描已结束时直接追加到列表；还在扫则等 finishScan 统一渲染
+        if (!scanning) addScanResult(endpoint, true);
+        if (scanStatus != null) {
+            scanStatus.setText("发现无线调试 " + endpoint + "（点一下填入，已配对可直接连接）");
+        }
+    }
+
+    private String lastMdnsLogged = "";
 
     private static String ipToString(int ip) {
         return ((ip >>> 24) & 0xff) + "." + ((ip >>> 16) & 0xff) + "." + ((ip >>> 8) & 0xff) + "." + (ip & 0xff);
@@ -549,10 +943,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void startConnect() {
-        if (connecting || connected) return;
+        if (connecting || connected || pairing) return;
         final String host = ipEdit.getText().toString().trim();
         if (host.length() == 0) {
-            statusText.setText("请输入目标 IP");
+            postStatus("请输入目标 IP");
             return;
         }
         int adbPort = DEFAULT_ADB_PORT;
@@ -563,24 +957,118 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 .putString("ip", host).putString("port", String.valueOf(p)).apply();
         connecting = true;
         connectBtn.setEnabled(false);
+        pairBtn.setEnabled(false);
         touchQueue.clear();
         lastServerLine = "";
+        logEvent("开始连接 " + host + ":" + p);
         new Thread(new Runnable() {
             @Override public void run() { doConnect(host, p); }
         }, "jkc-simple-connect").start();
     }
 
+    /** Android 11+ 无线调试配对：目标机“使用配对码配对设备”的随机端口 + 6 位配对码。 */
+    private void startPair() {
+        if (pairing || connecting || connected) return;
+        final String host = ipEdit.getText().toString().trim();
+        if (host.length() == 0) {
+            postStatus("请输入目标 IP（配对弹窗和无线调试主页面显示的 IP）");
+            return;
+        }
+        int pp = -1;
+        try { pp = Integer.parseInt(pairPortEdit.getText().toString().trim()); } catch (Throwable ignored) {}
+        if (pp <= 0 || pp > 65535) {
+            postStatus("请输入目标机“使用配对码配对设备”弹窗里的配对端口");
+            return;
+        }
+        final String code = pairCodeEdit.getText().toString().trim();
+        if (!code.matches("\\d{6}")) {
+            postStatus("请输入 6 位数字配对码");
+            return;
+        }
+        final int pairPort = pp;
+        getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit()
+                .putString("ip", host).putString("pairport", String.valueOf(pairPort)).apply();
+        pairing = true;
+        autoConnectAfterPair = false;
+        pairBtn.setEnabled(false);
+        connectBtn.setEnabled(false);
+        logEvent("开始无线调试配对 " + host + ":" + pairPort);
+        new Thread(new Runnable() {
+            @Override public void run() { doPair(host, pairPort, code); }
+        }, "jkc-simple-pair").start();
+    }
+
+    private void doPair(String host, int pairPort, String code) {
+        try {
+            AdbPairing.pair(host, pairPort, code, new File(getFilesDir(), TLS_KEY_FILE),
+                    new AdbPairing.Listener() {
+                        @Override public void onStatus(String msg) { postStatus(msg); }
+                    });
+            if (!destroyed) {
+                logEvent("配对成功并已保存配对密钥；正在通过 mDNS 自动查找无线调试连接端口（无需重新配对）");
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (portEdit != null) portEdit.setText("");
+                        autoConnectAfterPair = true;
+                        if (statusText != null) {
+                            statusText.setText("配对成功！已保存密钥，正在自动查找无线调试连接端口（无需再次配对）…");
+                        }
+                        if (!destroyed) startMdnsDiscovery(true, host, scanGen);
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "pair failed", t);
+            if (!destroyed) postStatus("配对失败：" + oneLine(String.valueOf(t.getMessage())));
+        } finally {
+            pairing = false;
+            if (!destroyed) {
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        pairBtn.setEnabled(true);
+                        connectBtn.setEnabled(!connected && !connecting);
+                    }
+                });
+            }
+        }
+    }
+
     private void doConnect(String host, int adbPort) {
         SelfAdb a = null;
         try {
-            postStatus("ADB 连接 " + host + ":" + adbPort + " ...");
-            a = new SelfAdb(new SelfAdb.Listener() {
-                @Override public void onStatus(String msg) { postStatus(msg); }
-            });
-            adb = a;
-            a.connect(host, adbPort, 60000L);
-            if (destroyed) return;
-            postStatus("ADB 已连接：" + oneLine(a.getBanner()));
+            SelfAdb existing = adb;
+            boolean reused = existing != null && existing.isConnected()
+                    && host.equals(activeAdbHost) && adbPort == activeAdbPort;
+            if (reused) {
+                a = existing;
+                logEvent("复用已授权的 ADB 连接 " + host + ":" + adbPort + "，不再重新认证");
+                postStatus("ADB 已连接（复用已授权连接，无需重新弹授权）");
+            } else {
+                postStatus("ADB 连接 " + host + ":" + adbPort + " ...");
+                if (existing != null) {
+                    try { existing.close(); } catch (Throwable ignored) {}
+                }
+                a = new SelfAdb(new SelfAdb.Listener() {
+                    @Override public void onStatus(String msg) { postStatus(msg); }
+                }, new File(getFilesDir(), TLS_KEY_FILE), new File(getFilesDir(), PLAIN_KEY_FILE));
+                adb = a;
+                activeAdbHost = host;
+                activeAdbPort = adbPort;
+                a.connect(host, adbPort, 60000L);
+                if (destroyed) return;
+                String keyInfo = " 密钥指纹 " + a.getKeyFingerprint()
+                        + (a.wasAuthPrompted() ? "｜本次目标机弹了授权" : "｜目标机已认可保存密钥（未弹授权）");
+                logEvent("ADB 已连接" + (a.isTls() ? "（TLS 无线调试）" : "（传统明文 5555，复用已保存密钥）") + keyInfo);
+                postStatus("ADB 已连接" + (a.isTls() ? "（TLS 无线调试）" : "（传统明文）") + "：" + oneLine(a.getBanner()));
+                // 目标机 Android 10 默认 7 天后让“始终允许”的密钥过期；通过 shell 把授权有效期设为 0（永不过期）。
+                try {
+                    String out = a.shell("settings put global adb_allowed_connection_time 0 2>/dev/null; "
+                            + "settings get global adb_allowed_connection_time 2>/dev/null", 2500L);
+                    logEvent("目标机 ADB 授权有效期：adb_allowed_connection_time=" + oneLine(out) + "（0=永不过期）");
+                } catch (Throwable t) {
+                    logEvent("设置目标机 ADB 授权有效期失败（忽略）：" + oneLine(String.valueOf(t.getMessage())));
+                }
+            }
 
             try {
                 a.shell("pkill -f com.jkc.remote.simple.Server 2>/dev/null; "
@@ -629,7 +1117,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             connecting = false;
             if (!destroyed) {
                 ui.post(new Runnable() {
-                    @Override public void run() { connectBtn.setEnabled(!connected); }
+                    @Override public void run() {
+                        connectBtn.setEnabled(!connected);
+                        pairBtn.setEnabled(!pairing && !connected);
+                    }
                 });
             }
         }
@@ -644,9 +1135,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     String ln;
                     while ((ln = br.readLine()) != null) {
                         if (ln.length() > 0) {
-                            Log.i(TAG, "server> " + ln);
                             lastServerLine = oneLine(ln);
-                            if (!connected && !destroyed) postStatus("服务端: " + lastServerLine);
+                            logEvent("服务端: " + lastServerLine);
+                            if (!connected && !destroyed) {
+                                final String text = "服务端: " + lastServerLine;
+                                ui.post(new Runnable() {
+                                    @Override public void run() {
+                                        if (statusText != null) statusText.setText(text);
+                                    }
+                                });
+                            }
                         }
                     }
                 } catch (Throwable ignored) {}
@@ -674,7 +1172,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     csd = null;
                     boolean first = !connected;
                     Log.i(TAG, "config " + w + "x" + h + " rot=" + rot + (first ? "" : " (rotation)"));
+                    logEvent("目标画面 " + w + "x" + h + " rotation=" + rot);
                     applyClientOrientationToVideo(w, h, rot);
+                    ui.post(new Runnable() {
+                        @Override public void run() { scheduleSurfaceLayout(); }
+                    });
                     if (first) {
                         connected = true;
                         postStatus("已连接 " + w + "x" + h);
@@ -850,7 +1352,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-        // 跟随旋转后 SurfaceView 尺寸变化：若解码器尚未建立（Surface 刚重建）就补建。
+        // 尺寸由 FitFrameLayout 同步算好，surfaceChanged 只需在 Surface 刚重建时补建解码器。
         startDecoderIfReady();
     }
 
@@ -881,6 +1383,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 } catch (Throwable t) {
                     Log.w(TAG, "setRequestedOrientation failed", t);
                 }
+                scheduleSurfaceLayout();
             }
         });
     }
@@ -988,8 +1491,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         lastRequestedOrientation = -1;
                         try { setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED); } catch (Throwable ignored) {}
                     }
+                    scheduleSurfaceLayout();
                     panel.setVisibility(View.VISIBLE);
                     connectBtn.setEnabled(true);
+                    pairBtn.setEnabled(!pairing && !connecting);
                     showNavBarOnUi(false);
                 }
             });
@@ -998,8 +1503,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private void closeConnection() {
         connected = false;
+        videoW = 0;
+        videoH = 0;
         csd = null;
         touchQueue.clear();
+        ui.post(new Runnable() {
+            @Override public void run() { scheduleSurfaceLayout(); }
+        });
         Socket vs = videoSocket;
         videoSocket = null;
         if (vs != null) try { vs.close(); } catch (Throwable ignored) {}
@@ -1012,8 +1522,41 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (sh != null) try { sh.close(); } catch (Throwable ignored) {}
     }
 
-    private void postStatus(final String msg) {
+    /** 记录一条日志（内存环形缓冲，最多 60 行），并输出到 logcat；长按日志弹窗从这里读取。 */
+    private void logEvent(String msg) {
+        if (msg == null) return;
+        String line;
+        synchronized (logLines) {
+            String ts = DateFormat.format("HH:mm:ss", System.currentTimeMillis()).toString();
+            line = ts + " " + oneLine(msg);
+            while (logLines.size() >= LOG_MAX) logLines.removeFirst();
+            logLines.addLast(line);
+        }
         Log.i(TAG, msg);
+    }
+
+    /** 长按顶部说明文字、或连接后长按“按键”/“拖动”显示日志，约 3 秒后自动消失。 */
+    private void showLogPopup() {
+        if (destroyed || logPopup == null) return;
+        StringBuilder sb = new StringBuilder();
+        synchronized (logLines) {
+            int total = logLines.size();
+            int skip = Math.max(0, total - 18);
+            int i = 0;
+            for (String l : logLines) {
+                if (i++ < skip) continue;
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(l);
+            }
+        }
+        logPopup.setText(sb.length() == 0 ? "暂无日志" : sb.toString());
+        logPopup.setVisibility(View.VISIBLE);
+        ui.removeCallbacks(hideLogRunnable);
+        ui.postDelayed(hideLogRunnable, 3000L);
+    }
+
+    private void postStatus(final String msg) {
+        logEvent(msg);
         ui.post(new Runnable() {
             @Override public void run() {
                 if (statusText != null) statusText.setText(msg);
@@ -1063,6 +1606,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         destroyed = true;
         connecting = false;
         scanGen++;
+        stopMdnsDiscovery();
         scanning = false;
         closeConnection();
         final SelfAdb a = adb;
@@ -1079,4 +1623,120 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         super.onDestroy();
     }
+    /**
+     * v0.3.3 根容器：每次 onMeasure/onLayout 都用自身真实宽高同步计算 SurfaceView 的矩形，
+     * 彻底摆脱转屏/退出游戏时 root 尺寸异步变化导致的“小画面”；
+     * 画面全屏铺满整块屏幕直到挖孔边缘（不留顶部黑边），DisplayCutout 仅用于面板文字避让。
+     */
+    private final class FitFrameLayout extends FrameLayout {
+        private int cutL, cutT, cutR, cutB;
+        private String lastLogged = "";
+
+        FitFrameLayout(Context c) {
+            super(c);
+            setBackgroundColor(Color.BLACK);
+        }
+
+        private int[] rectFor(int W, int H) {
+            if (W <= 0 || H <= 0) return new int[]{0, 0, 0, 0};
+            int vw = videoW, vh = videoH;
+            if (vw <= 0 || vh <= 0) return new int[]{0, 0, W, H};
+            // v0.3.3：画面全屏铺满到挖孔/屏幕边缘（不留顶部黑边）；挖孔安全区只用于面板文字避让
+            return ViewportFit.fullPlace(W, H, vw, vh);
+        }
+
+        private boolean updateCutout(int l, int t, int r, int b) {
+            l = Math.max(0, l); t = Math.max(0, t); r = Math.max(0, r); b = Math.max(0, b);
+            if (l == cutL && t == cutT && r == cutR && b == cutB) return false;
+            cutL = l; cutT = t; cutR = r; cutB = b;
+            if (panel != null) {
+                panel.setPadding(dp(10) + cutL, dp(10) + cutT, dp(10) + cutR, dp(10));
+            }
+            return true;
+        }
+
+        /** 读取当前 WindowInsets 的挖孔安全区；返回是否有变化。 */
+        private boolean refreshCutoutFromRoot() {
+            if (Build.VERSION.SDK_INT < 28) return false;
+            try {
+                WindowInsets wi = getRootWindowInsets();
+                if (wi == null) return false;
+                DisplayCutout dc = wi.getDisplayCutout();
+                if (dc == null) return updateCutout(0, 0, 0, 0);
+                return updateCutout(dc.getSafeInsetLeft(), dc.getSafeInsetTop(),
+                        dc.getSafeInsetRight(), dc.getSafeInsetBottom());
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+
+        @Override public WindowInsets onApplyWindowInsets(WindowInsets insets) {
+            WindowInsets out = super.onApplyWindowInsets(insets);
+            if (Build.VERSION.SDK_INT >= 28 && insets != null) {
+                DisplayCutout dc = insets.getDisplayCutout();
+                boolean changed = dc == null
+                        ? updateCutout(0, 0, 0, 0)
+                        : updateCutout(dc.getSafeInsetLeft(), dc.getSafeInsetTop(),
+                        dc.getSafeInsetRight(), dc.getSafeInsetBottom());
+                if (changed) requestLayout();
+            }
+            return out;
+        }
+
+        @Override protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            if (refreshCutoutFromRoot()) requestLayout();
+            post(new Runnable() { @Override public void run() {
+                if (refreshCutoutFromRoot()) requestLayout();
+            }});
+        }
+
+        @Override protected void onMeasure(int widthSpec, int heightSpec) {
+            int W = MeasureSpec.getSize(widthSpec);
+            int H = MeasureSpec.getSize(heightSpec);
+            refreshCutoutFromRoot();
+            int[] rect = rectFor(W, H);
+            if (surfaceView != null && rect[2] > 0 && rect[3] > 0) {
+                ViewGroup.LayoutParams glp = surfaceView.getLayoutParams();
+                if (glp instanceof FrameLayout.LayoutParams) {
+                    FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) glp;
+                    if (lp.width != rect[2] || lp.height != rect[3]) {
+                        lp.width = rect[2];
+                        lp.height = rect[3];
+                    }
+                    int g = Gravity.TOP | Gravity.START;
+                    if (lp.gravity != g) lp.gravity = g;
+                }
+            }
+            super.onMeasure(widthSpec, heightSpec);
+            // 兜底：确保 SurfaceView 的测量尺寸就是适配后的尺寸（不拉伸、不超安全区）
+            if (surfaceView != null && rect[2] > 0 && rect[3] > 0
+                    && (surfaceView.getMeasuredWidth() != rect[2] || surfaceView.getMeasuredHeight() != rect[3])) {
+                surfaceView.measure(MeasureSpec.makeMeasureSpec(rect[2], MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(rect[3], MeasureSpec.EXACTLY));
+            }
+        }
+
+        @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            super.onLayout(changed, l, t, r, b);
+            if (surfaceView == null) return;
+            int W = r - l, H = b - t;
+            refreshCutoutFromRoot();
+            int[] rect = rectFor(W, H);
+            if (rect[2] <= 0 || rect[3] <= 0) return;
+            if (surfaceView.getLeft() != rect[0] || surfaceView.getTop() != rect[1]
+                    || surfaceView.getRight() != rect[0] + rect[2]
+                    || surfaceView.getBottom() != rect[1] + rect[3]) {
+                surfaceView.layout(rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]);
+            }
+            String key = rect[0] + "," + rect[1] + "," + rect[2] + "," + rect[3]
+                    + " root=" + W + "x" + H + " cut=" + cutL + "/" + cutT + "/" + cutR + "/" + cutB
+                    + " video=" + videoW + "x" + videoH;
+            if (!key.equals(lastLogged)) {
+                lastLogged = key;
+                Log.i(TAG, "FitFrameLayout rect=" + key);
+            }
+        }
+    }
+
 }

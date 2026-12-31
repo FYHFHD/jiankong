@@ -1,0 +1,64 @@
+简控 v0.3.0 自检报告（JVM / 编译 / 打包）
+
+日期：2026-12-31
+
+一、SPAKE2 官方向量（BoringSSL spake25519 fuzz oracle）
+- 向量来源：/tmp/spake2-java/src/test/resources/oracle-vectors/boringssl-spake2-fuzz-vectors.jsonl（512 条，已转 TSV 压缩进 tests/jvm/vectors.tsv.gz）
+- 实现：client/src/com/jkc/remote/simple/AdbSpake2.java + third_party/curve25519-elisabeth
+- 结果：SPAKE2 oracle vectors: 512/512（消息 32B 与共享密钥 64B 逐字节一致）
+
+二、JVM 端到端自检 tests/jvm/src/jvmtest/JvmSelfTest.java（29/29 PASS）
+环境：JDK 17 + Conscrypt 2.5.2（JVM 测试桩 android.net.ssl.SSLSockets 转发 Conscrypt.exportKeyingMaterial）
+1.  HKDF-SHA256 RFC 5869 TC1 向量通过
+2.  AES-128-GCM 8192B 加密/解密往返通过
+3.  AES-128-GCM 篡改密文被拒绝
+4.  无线调试密钥持久化文件写入通过（1215~1219 字节 PKCS#8）
+5.  自签证书 SHA256withRSA 解析、自校验通过
+6.  证书公钥 modulus 与密钥匹配（修复 SPKI 二次包装后）
+7.  证书 subject == issuer == CN=jiankong
+8.  第二次 loadOrCreate 复用同一把密钥（modulus 相同）
+9.  AUTH_RSAPUBLICKEY payload = 700 字符 base64 + NUL（共 701B）
+10. Pairing PeerInfo payload = base64 + " jiankong" + NUL（共 710B）
+11. Android RSAPublicKey 编码 524 字节（n0inv/ntt/rr 布局与 v0.2.0 相同算法）
+12. ViewportFit：竖屏 1080x2336 in 1080x2400 => 1080x2336
+13. ViewportFit：横屏 2336x1080 in 2400x1080 => 2336x1080
+14. ViewportFit：1920x1080 in 2340x1080 => 1920x1080（16:9 不拉伸）
+15. ViewportFit：64x64 方视频 => 1080x1080 居中（放大填满、不变形）
+16. ViewportFit：旋转瞬时 1920x1080 in 1080x2340 保持 16:9 比例
+17. ViewportFit：未连接（video=0）填满容器
+18. Mock TLS 1.3 配对服务器（TLS exporter + SPAKE2 Bob + HKDF + AES-GCM PeerInfo）无异常
+19. AdbPairing.pair 成功生成持久密钥文件
+20. 配对服务器收到客户端 PeerInfo 且包含 " jiankong"
+21. 配对服务器解出的客户端 ADB 公钥（524B）与本地密钥 modulus 一致
+22. Mock ADB TLS 端口：第一次明文 CNXN → 服务端回 A_STLS；客户端自动重连
+23. 第二次连接：CNXN → A_STLS → 客户端 A_STLS(0x01000000) → TLS 1.3 → 服务端 A_CNXN → SelfAdb 连接成功且 isTls()==true
+24. TLS ADB banner 解析正确（device::mock）
+25. 客户端 TLS 证书公钥 == 配对保存的同一把 RSA 密钥（modulus 一致）
+26. Mock ADB TLS 服务器无异常
+27. 错误 6 位配对码被拒绝，中文报错“配对码错误或配对会话已失效”
+28. 传统明文 5555 路径（临时 RSA 密钥 + 两次 A_AUTH 挑战签名/公钥 + A_CNXN）仍连接成功且 isTls()==false
+29. 明文 AUTH_RSAPUBLICKEY payload 格式与 v0.2.0 一致（base64 + NUL）；mock 明文服务器无异常
+输出：SUMMARY passed=29 failed=0
+
+三、Android 14 / 15 / 16 编译检查
+- 客户端（client/src + third_party/curve25519-elisabeth/src）：
+  android-34 PASS；android-35 PASS；android-36 PASS
+- 服务端（server/src）：
+  android-34 PASS；android-35 PASS；android-36 PASS
+- 说明：javac 只覆盖公开 SDK 符号；服务端隐藏 API 通过反射调用，已按 AOSP android-14/15/16 源码核对（见 docs/android14_15_compatibility_v0.3.0.md）。
+
+四、APK 产物检查
+- 构建命令：JAVA_HOME=jdk-17.0.13+11 ANDROID_JAR=android-36/android.jar BUILD_TOOLS=36.0.0 KS=jkc-mod.keystore bash scripts/build.sh（退出码 0）
+- 简控-v0.3.0.apk：140539 bytes
+- SHA-256：05c5626659c0be99d1bdf98b988b7a25287541cbcf9915fd5436117d5f846f81
+- classes.dex：83024 bytes，SHA-256 a57989c9fbef508db92bdebeae7413735cd8efb676a6b4d93ed1247f1456146e（APK 内一致）
+- assets/jkc_simple_server.dex：18648 bytes，SHA-256 1b756e2d02c7ca9397762a6c7023a37643b54ae1ddb05941346745bc71954086（APK 内一致）
+- aapt dump badging：package com.jkc.remote.simple，versionCode 12，versionName 0.3.0，sdkVersion 24，targetSdkVersion 28，uses-permission INTERNET，label 简控
+- apksigner verify：v2=true、v3=true、v1=false、1 signer，证书 SHA-256 6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9（与 v0.2.0 相同）
+- APK 文件数 16，无 lib/ 目录
+- 干净复现：把 简控-v0.3.0-源码.zip 解压到空目录重跑 build.sh，得到字节完全一致的 APK（SHA-256 同为 05c5626659c0be99d1bdf98b988b7a25287541cbcf9915fd5436117d5f846f81），classes.dex 与服务端 dex 哈希也一致
+
+五、未执行
+- Android 14 / 15 真机或模拟器实测（环境无 KVM、无 system-images）
+- 真实 Android 11+ 设备无线调试配对（协议已按 AOSP/libadb 核对并用 mock 验证；真机兼容性待确认）
+- 华为等厂商 ROM 的 DisplayManager 镜像虚拟显示 / 编码器差异实测

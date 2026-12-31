@@ -7,17 +7,12 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.math.BigInteger;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.security.KeyPair;
-import java.security.KeyPairGenerator;
 import java.security.PrivateKey;
-import java.security.Signature;
-import java.security.interfaces.RSAPublicKey;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -25,16 +20,18 @@ import java.util.Map;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
+import javax.net.ssl.SSLSocket;
+
 /**
  * JKC 自研 ADB host 客户端（极简版）。
  *
- * 每次连接现场生成一把临时 2048 位 RSA 密钥，不落盘、不保存历史密钥：
- *   - 目标机每次都会弹一次“允许 USB 调试”授权，安全性更高，也彻底没有密钥持久化/迁移代码。
- *   - CNXN / AUTH（RSA SHA1 签名 + Android RSAPublicKey 公钥块）
- *   - OPEN / OKAY / WRTE / CLSE + 单连接多路复用
- *   - shell（短命令 + 长连接日志流） / sync（推送 dex）
- *
- * 仅支持传统 ADB TCP（5555 / adb tcpip 5555）；Android 11+ 无线调试 TLS 不在范围内。
+ * - 传统明文 ADB（5555）：使用 App 私有目录持久密钥 jkc_adb_key_v2.bin，AUTH_SIGNATURE 采用
+ *   标准 ADB 签名（token 直接当 SHA-1 摘要填 PKCS#1 v1.5 块，不再二次哈希）；目标机允许一次后免再弹。
+ * - Android 11+ 无线调试（随机连接端口）：adbd 回 A_STLS 后自动改用已配对的持久密钥升级 TLS 1.3，
+ *   再走标准 CNXN/AUTH；只需配对一次。
+ * - CNXN / AUTH（标准 ADB RSA 签名 + Android RSAPublicKey 公钥块）
+ * - OPEN / OKAY / WRTE / CLSE + 单连接多路复用
+ * - shell（短命令 + 长连接日志流） / sync（推送 dex）
  */
 public class SelfAdb {
 
@@ -58,8 +55,11 @@ public class SelfAdb {
     private static final int MAX_PAYLOAD = 64 * 1024;
 
     private final Listener listener;
+    private final File tlsKeyFile;
+    private final File plainKeyFile;
     private PrivateKey privateKey;
     private byte[] publicKeyPayload;
+    private AdbCrypto.KeyMaterial tlsKey;
 
     private Socket socket;
     private InputStream in;
@@ -71,14 +71,42 @@ public class SelfAdb {
     private volatile int deviceMaxData = MAX_PAYLOAD;
     private volatile boolean connected;
     private volatile boolean readerRunning;
+    private volatile boolean tlsActive;
     private volatile String banner = "";
+    private volatile boolean authPrompted;
 
-    public SelfAdb(Listener listener) {
+    public SelfAdb(Listener listener, File tlsKeyFile) {
+        this(listener, tlsKeyFile, null);
+    }
+
+    public SelfAdb(Listener listener, File tlsKeyFile, File plainKeyFile) {
         this.listener = listener;
+        this.tlsKeyFile = tlsKeyFile;
+        this.plainKeyFile = plainKeyFile;
     }
 
     public String getBanner() {
         return banner;
+    }
+
+    public boolean isTls() {
+        return tlsActive;
+    }
+
+    /** 本次连接目标机是否要求重新授权（收到第二次 AUTH token，需要再发公钥）。 */
+    public boolean wasAuthPrompted() {
+        return authPrompted;
+    }
+
+    /** 当前 ADB 连接是否仍存活（用于复用已授权连接，避免重复认证）。 */
+    public boolean isConnected() {
+        Socket s = socket;
+        return connected && s != null && s.isConnected() && !s.isClosed();
+    }
+
+    /** 当前连接所用 RSA 密钥指纹（与目标机授权弹窗显示一致），用于日志确认密钥没有变化。 */
+    public String getKeyFingerprint() {
+        return AdbCrypto.keyFingerprint(tlsKey);
     }
 
     private void post(String s) {
@@ -87,96 +115,67 @@ public class SelfAdb {
         }
     }
 
-    // ---------------- 临时密钥（不落盘） ----------------
+    // ---------------- 密钥 ----------------
 
-    private void generateKey() throws IOException {
-        try {
-            KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
-            kpg.initialize(2048);
-            KeyPair kp = kpg.generateKeyPair();
-            privateKey = kp.getPrivate();
-            RSAPublicKey pub = (RSAPublicKey) kp.getPublic();
-            byte[] raw = encodeAndroidPublicKey(pub.getModulus(), pub.getPublicExponent());
-            byte[] b = base64Encode(raw).getBytes("US-ASCII");
-            byte[] payload = new byte[b.length + 1];
-            System.arraycopy(b, 0, payload, 0, b.length);
-            payload[b.length] = 0; // AUTH_RSAPUBLICKEY 以 NUL 结尾
-            publicKeyPayload = payload;
-        } catch (Throwable t) {
-            throw new IOException("生成 ADB 临时密钥失败: " + t, t);
-        }
-    }
-
-    private byte[] signToken(byte[] token) throws IOException {
-        try {
-            Signature sig = Signature.getInstance("SHA1withRSA");
-            sig.initSign(privateKey);
-            sig.update(token == null ? new byte[0] : token);
-            return sig.sign();
-        } catch (Throwable t) {
-            throw new IOException("ADB 签名失败: " + t, t);
-        }
-    }
-
-    private static byte[] toFixedLE(BigInteger v, int len) {
-        byte[] out = new byte[len];
-        byte[] be = v.toByteArray();
-        for (int i = 0; i < len; i++) {
-            int idx = be.length - 1 - i;
-            out[i] = idx >= 0 ? be[idx] : 0;
-        }
-        return out;
+    private void useKey(AdbCrypto.KeyMaterial km) {
+        this.tlsKey = km;
+        this.privateKey = km.privateKey;
+        this.publicKeyPayload = km.authPayload;
     }
 
     /**
-     * Android 自定义 RSAPublicKey 结构（524 字节，小端）：
-     *   uint32 words=64, uint32 n0inv=-1/n[0] mod 2^32, uint8 n[256], uint8 rr[256], uint32 e
+     * 传统明文 ADB：使用 App 私有目录的持久化密钥 jkc_adb_key_v2.bin（与无线调试配对密钥分开，
+     * 避免未配对时误把临时生成的配对密钥当已配对密钥）。目标机首次弹窗勾选“一律允许”并点“允许”后
+     * adbd 会记住公钥，后续连接直接 A_CNXN，不再重复授权。
      */
-    private static byte[] encodeAndroidPublicKey(BigInteger n, BigInteger e) throws IOException {
-        if (n.bitLength() != 2048) throw new IOException("ADB 只支持 2048 位 RSA");
-        BigInteger r32 = BigInteger.ONE.shiftLeft(32);
-        BigInteger n0 = n.mod(r32);
-        BigInteger n0inv = r32.subtract(n0.modInverse(r32)).mod(r32);
-        BigInteger rr = BigInteger.ONE.shiftLeft(4096).mod(n);
-        ByteBuffer bb = ByteBuffer.allocate(524).order(ByteOrder.LITTLE_ENDIAN);
-        bb.putInt(64);
-        bb.putInt(n0inv.intValue());
-        bb.put(toFixedLE(n, 256));
-        bb.put(toFixedLE(rr, 256));
-        bb.putInt(e.intValue());
-        return bb.array();
+    private void loadOrCreatePlainKey() throws IOException {
+        if (plainKeyFile != null) {
+            useKey(AdbCrypto.loadOrCreateTlsKey(plainKeyFile));
+        } else {
+            useKey(AdbCrypto.generateEphemeral());
+        }
     }
 
-    private static final char[] B64 =
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
+    /** Android 11+ 无线调试：只读取配对时保存的持久密钥；没配对过就明确报错。 */
+    private void loadPairedTlsKey() throws IOException {
+        AdbCrypto.KeyMaterial km = AdbCrypto.loadTlsKey(tlsKeyFile);
+        if (km == null) {
+            throw new IOException("目标机是 Android 11+ 无线调试（TLS 随机端口）：请先填目标 IP、配对端口和 6 位配对码点“配对”，再连接");
+        }
+        useKey(km);
+    }
 
-    private static String base64Encode(byte[] data) {
-        StringBuilder sb = new StringBuilder((data.length + 2) / 3 * 4);
-        int i = 0;
-        while (i + 2 < data.length) {
-            int v = ((data[i] & 0xff) << 16) | ((data[i + 1] & 0xff) << 8) | (data[i + 2] & 0xff);
-            sb.append(B64[(v >>> 18) & 63]).append(B64[(v >>> 12) & 63])
-                    .append(B64[(v >>> 6) & 63]).append(B64[v & 63]);
-            i += 3;
-        }
-        int rem = data.length - i;
-        if (rem == 1) {
-            int v = (data[i] & 0xff) << 16;
-            sb.append(B64[(v >>> 18) & 63]).append(B64[(v >>> 12) & 63]).append("==");
-        } else if (rem == 2) {
-            int v = ((data[i] & 0xff) << 16) | ((data[i + 1] & 0xff) << 8);
-            sb.append(B64[(v >>> 18) & 63]).append(B64[(v >>> 12) & 63])
-                    .append(B64[(v >>> 6) & 63]).append('=');
-        }
-        return sb.toString();
+    private byte[] signToken(byte[] token) throws IOException {
+        return AdbCrypto.signToken(privateKey, token);
     }
 
     // ---------------- 连接 + 认证 ----------------
 
-    /** 连接目标机 adbd：第一次回签名（新临时 key 必被拒），第二次回公钥触发目标机授权。 */
+    private static final int A_STLS_VERSION = 0x01000000;
+
+    private static final class TlsRetryNeeded extends IOException {}
+
+    /**
+     * 连接目标机 adbd：
+     * - 传统明文端口：首次用持久密钥回签名/公钥，目标机弹一次授权；授权后 adbd 记住公钥，后续免弹。
+     * - Android 11+ 无线调试端口：收到 A_STLS 后改用已配对持久密钥重连并升级 TLS 1.3。
+     */
     public void connect(String host, int port, long timeoutMs) throws IOException {
         close();
-        generateKey();
+        try {
+            connectAttempt(host, port, timeoutMs, false);
+        } catch (TlsRetryNeeded retry) {
+            close();
+            connectAttempt(host, port, timeoutMs, true);
+        }
+    }
+
+    private void connectAttempt(String host, int port, long timeoutMs, boolean tlsAttempt) throws IOException {
+        tlsActive = false;
+        authPrompted = false;
+        banner = "";
+        if (tlsAttempt) loadPairedTlsKey(); else loadOrCreatePlainKey();
+
         Socket s = new Socket();
         try {
             s.setTcpNoDelay(true);
@@ -202,6 +201,7 @@ public class SelfAdb {
             int tokens = 0;
             long lastPublicKeyAt = 0L;
             boolean gotCnxn = false;
+            boolean tlsWaitPosted = false;
             while (System.currentTimeMillis() < deadline) {
                 Message m = readMessage(this.in, deadline);
                 if (m == null) break;
@@ -213,6 +213,14 @@ public class SelfAdb {
                     gotCnxn = true;
                     break;
                 } else if (m.cmd == A_AUTH) {
+                    if (tlsActive) {
+                        // TLS 连接由客户端证书鉴权；若还收到 AUTH 说明目标机未认可这把配对密钥。
+                        if (!tlsWaitPosted) {
+                            tlsWaitPosted = true;
+                            post("TLS 已连接，等待目标机确认配对密钥…");
+                        }
+                        continue;
+                    }
                     if (m.arg0 != AUTH_TOKEN) {
                         throw new IOException("ADB 要求未知认证类型 " + m.arg0);
                     }
@@ -223,7 +231,8 @@ public class SelfAdb {
                     } else {
                         long now = System.currentTimeMillis();
                         if (tokens == 2) {
-                            post("等待目标机授权：请在目标机弹窗点“允许”（每次连接都会重新弹一次）");
+                            authPrompted = true;
+                            post("等待目标机授权：请勾选“一律允许/始终允许”再点“允许”（首次需要，之后免重复授权）");
                             sendPacket(A_AUTH, AUTH_RSAPUBLICKEY, 0, publicKeyPayload, 0, publicKeyPayload.length);
                             lastPublicKeyAt = now;
                         } else if (now - lastPublicKeyAt >= 2500L) {
@@ -232,12 +241,32 @@ public class SelfAdb {
                         }
                     }
                 } else if (m.cmd == A_STLS) {
-                    throw new IOException("目标机要求 TLS 无线调试（Android 11+）；极简版只支持传统 TCP 5555");
+                    if (!tlsAttempt) throw new TlsRetryNeeded();
+                    if (tlsActive) throw new IOException("目标机重复请求 TLS 升级");
+                    post("检测到 Android 11+ 无线调试 TLS 端口，升级 TLS 1.3…");
+                    sendPacket(A_STLS, A_STLS_VERSION, 0, null, 0, 0);
+                    try { s.setSoTimeout(8000); } catch (Throwable ignored) {}
+                    SSLSocket ssl = AdbCrypto.upgradeToTls(s, host, port, tlsKey);
+                    this.socket = ssl;
+                    this.in = ssl.getInputStream();
+                    this.out = ssl.getOutputStream();
+                    s = ssl;
+                    this.tlsActive = true;
+                    try { ssl.setSoTimeout(300); } catch (Throwable ignored) {}
+                    deadline = System.currentTimeMillis() + Math.max(5000L, timeoutMs);
+                    post("TLS 1.3 已连接，等待 ADB 认证（已配对设备直接通过）…");
                 } else if (m.cmd == A_CLSE) {
+                    if (tlsActive) {
+                        throw new IOException("目标机关闭了无线调试连接：配对密钥可能已失效，请重新配对");
+                    }
                     throw new IOException("目标机关闭了 ADB 连接（可能拒绝了授权，或端口不是明文 ADB）");
                 }
             }
             if (!gotCnxn) {
+                if (tlsAttempt) {
+                    throw new IOException("无线调试 TLS 连接未通过认证（" + (timeoutMs / 1000L)
+                            + " 秒）。请确认已用目标机“使用配对码配对设备”完成配对，配对码/密钥未失效");
+                }
                 throw new IOException("ADB 连接超时/未授权（" + (timeoutMs / 1000L) + " 秒）。确认目标机已解锁并点了“允许”");
             }
             s.setSoTimeout(0);
@@ -249,6 +278,9 @@ public class SelfAdb {
             }, "jkc-adb-reader");
             t.setDaemon(true);
             t.start();
+        } catch (TlsRetryNeeded retry) {
+            closeFailedConnect(s);
+            throw retry;
         } catch (IOException e) {
             closeFailedConnect(s);
             throw e;
@@ -516,6 +548,8 @@ public class SelfAdb {
     public void close() {
         readerRunning = false;
         connected = false;
+        tlsActive = false;
+        tlsKey = null;
         Socket s = socket;
         socket = null;
         if (s != null) try { s.close(); } catch (Throwable ignored) {}

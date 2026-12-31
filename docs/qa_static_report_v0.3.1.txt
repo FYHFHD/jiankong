@@ -1,0 +1,32 @@
+简控 v0.3.1 静态 QA 报告
+
+APK: jkc-selfremote/简控-v0.3.1.apk
+大小: 140539 bytes
+SHA-256: 62431da0138c591d8f9fb841ec7cd20248c2d10da5913ffc3a955ff3d125b513
+
+[PASS 01] 包名 com.jkc.remote.simple（与 v0.2.0 / v0.3.0 相同，可覆盖安装）
+[PASS 02] versionCode=13 versionName=0.3.1（aapt dump badging）
+[PASS 03] minSdkVersion=24 targetSdkVersion=28 compileSdkVersion=36
+[PASS 04] 权限仅 android.permission.INTERNET
+[PASS 05] application label='简控'；图标资源未改动
+[PASS 06] APK 16 个文件，无 lib/ 目录、无 .so
+[PASS 07] APK 内 classes.dex（84864 bytes）SHA-256 == build/classes.dex（21c1e14aae208e5fb693f8dc889defb7617c4f243115c8d2586d11bd577b76bb）
+[PASS 08] APK 内 assets/jkc_simple_server.dex（18648 bytes）SHA-256 == client/assets/jkc_simple_server.dex（1b756e2d02c7ca9397762a6c7023a37643b54ae1ddb05941346745bc71954086，与 v0.3.0 相同）
+[PASS 09] 客户端 javac 编译 + R8 通过；服务端 javac 编译 + R8 通过
+[PASS 10] 验签通过 v2=true v3=true v1=false 1 signer；证书 SHA-256 与 v0.2.0/v0.3.0 相同（6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9）
+[PASS 11] 客户端与服务端分别用 android-34 / android-35 / android-36 的 android.jar 全量编译通过
+[PASS 12] 修复：转屏布局竞态——新增 onConfigurationChanged + root 全局布局监听 + scheduleSurfaceLayout 80/220/500ms 延迟重算；surfaceCreated/surfaceChanged/S_CONFIG/closeConnection/handleDisconnected 均走 scheduleSurfaceLayout
+[PASS 13] 修复：沉浸式全屏——applyImmersiveFullscreen 在 onCreate / setContentView 后 / onWindowFocusChanged(true) / onConfigurationChanged / 转屏 400ms 后调用；Android 9+ 设置 LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+[PASS 14] 代码审查：updateSurfaceLayout 只在目标宽高/gravity 变化时 setLayoutParams，尺寸正确时直接 return（全局布局监听不会死循环）
+[PASS 15] 修复：传统 5555 首次后用持久密钥——MainActivity 传入 jkc_adb_key.bin；SelfAdb.loadOrCreatePlainKey 使用 AdbCrypto.loadOrCreateTlsKey；首次生成、后续复用
+[PASS 16] 代码审查：无线调试配对密钥 jkc_tls_key.bin 与 5555 密钥 jkc_adb_key.bin 分开；未配对连接随机端口仍会报“请先配对”，不会误把新生成的 5555 密钥当 TLS 配对密钥
+[PASS 17] 代码审查：TLS 连接流程不变（明文 CNXN 探测 → A_STLS 重试 → TLS1.3 → 已配对密钥直接 A_CNXN）
+[PASS 18] 代码审查：长按日志弹窗/缓冲区逻辑未改动（60 条缓冲、最后约 18 行、3 秒隐藏）
+[PASS 19] 代码审查：侧边可拖动三大金刚键逻辑未改动
+[PASS 20] 代码审查：服务端未改动；Android 14/15 兼容逻辑（DisplayManager createVirtualDisplay 优先 + SurfaceControl 回退）保持
+[PASS 21] 代码审查：无新增权限/组件/第三方依赖；无码率 UI/音频/帧缓冲
+[PASS 22] JVM 自检 34/34 通过（新增 5 项：5555 首次生成持久密钥、首次签名+公钥格式、持久密钥一次签名轮通过、密钥文件复用、mock 无异常）
+[PASS 23] SPAKE2 官方向量 512/512 通过
+[NOTE 01] 未真机实测转屏布局、沉浸式全屏观感、华为等 ROM 的 5555 持久授权行为（环境无真机/KVM/模拟器）
+[NOTE 02] 传统 5555 首次授权必须在目标机弹窗勾选“一律允许/始终允许”再点“允许”；只点“允许”不勾选时部分 ROM 不保存公钥，下次仍会弹窗
+[NOTE 03] 未发布 GitHub；未修改 v0.2.0/v0.3.0 已发布内容

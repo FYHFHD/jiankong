@@ -1,0 +1,48 @@
+简控 v0.3.4 静态质检报告（2026-12-31）
+======================================
+
+1. 版本与清单
+- package: com.jkc.remote.simple
+- versionCode=16, versionName=0.3.4
+- minSdk 24, targetSdk 28
+- 权限: android.permission.INTERNET（仅一项）
+
+2. 编译检查（javac -source 8 -target 8 -bootclasspath android.jar）
+- android-34: client rc=0, server rc=0
+- android-35: client rc=0, server rc=0
+- android-36: client rc=0, server rc=0
+
+3. JVM 自检
+- JvmSelfTest: SUMMARY passed=42 failed=0
+  - 公钥载荷: base64(700) + " jiankong" + NUL = 710 字节，结尾 " jiankong\0"
+  - 密钥指纹: 47 字符（16 字节 MD5 冒号格式），两次加载文件一致
+  - ViewportFit: fit 6 项 + fullPlace 5 项：
+    * portrait 1080x2400 / 1080x2336 => [-15, 0, 1110, 2400]
+    * landscape 2400x1080 / 2336x1080 => [0, -15, 2400, 1110]
+    * 16:9 横/竖屏退回 fitCenter；未连接铺满
+  - 明文 ADB 持久密钥测试：首次创建文件、第二次签名直接通过 mock 服务器校验流程（mock 不验证真实 RSA，但真实签名/Android 公钥已用 OpenSSL/cryptography 独立验证）
+- SPAKE2 BoringSSL oracle 向量: 512/512
+
+4. APK 产物
+- 文件: 简控-v0.3.4.apk
+- 大小: 148731 字节
+- SHA-256: a3463ffcdc5e4d15db4dfccd8d98a8bfc29de9a20ab6c04a81fcf6c10091628e
+- classes.dex: 96040 字节, SHA-256 5d9c43e07c15299b7b4ed1793db70ee3a9714a80be34ece6c57e724788e33629
+- assets/jkc_simple_server.dex: 18648 字节, SHA-256 1b756e2d02c7ca9397762a6c7023a37643b54ae1ddb05941346745bc71954086（与 v0.3.0 相同，服务端未改）
+- APK 内文件: 16 个，无 lib/ 目录
+- aapt dump badging: versionCode='16' versionName='0.3.4'，权限仅 INTERNET
+- apksigner verify：v2/v3 通过；签名证书 SHA-256 6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9
+- 删除 build/、APK、assets/jkc_simple_server.dex 后干净重编，APK SHA-256 一致
+
+5. 改动审查
+- AdbCrypto: authPayload/pairPayload 均为 base64 + " jiankong" + NUL；keyFingerprint 用 524 字节 Android 公钥 MD5，匹配框架 getFingerprints 算法。
+- SelfAdb: 5555 使用 jkc_adb_key.bin 持久密钥；新增 getKeyFingerprint() 供日志；无 plainKeyFile 时仍使用临时密钥（仅测试/TLS 构造函数）。
+- MainActivity: 删除 raw mDNS 300 行左右及 WifiManager/MulticastSocket/DNS 解析 imports；删除旧密钥清理循环；scheduleSurfaceLayout 单次 requestLayout；启动时仅在保存端口非 5555 才 mDNS 自动发现；启动日志区分 5555 授权密钥与无线调试配对状态；连接成功后 logEvent 输出密钥指纹。
+- ViewportFit: 删除 place()，仅保留 fit() 与 fullPlace()；fullPlace cover 尺寸 ceil(x - 1e-6) 修正 1px 浮点溢出。
+- Manifest: 删除 CHANGE_WIFI_MULTICAST_STATE，仅保留 INTERNET。
+- 仍存在未使用 imports 可能（javac 不报错）；APK 因 R8 已裁剪。
+
+6. 风险与未验证项（重要）
+- 未真机测试。重复 USB 调试授权弹窗的根因判断基于：真机截图（5555 + 已勾选始终允许仍弹 USB 调试授权）、AOSP adbd/framework 源码、官方 adb/libadb 公钥格式、OpenSSL 对签名与 Android 公钥编码的独立验证。修复采用标准 adb 公钥行格式（带空格注释），但目标机 ROM（EMUI/HarmonyOS 类）是否因此持久免授权需用户实测确认。
+- 覆盖安装保留旧 jkc_adb_key.bin（指纹不变）；目标机 old adb_keys 记录可能需要用户再点一次“始终允许”后按新格式重写。
+- 若仍重复弹窗，需抓取新日志：检查“密钥指纹”是否每次一致，以及 adb_allowed_connection_time（部分 ROM 可能设置短授权有效期）或 ROM 是否在每次连接时清 adb_keys。

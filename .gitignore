@@ -1,9 +1,8 @@
 # 构建产物
 /build/
 /client/assets/jkc_simple_server.dex
-简控-v0.2.0-unsigned.apk
-简控-v0.2.0.apk
 *.idsig
+tests/jvm/conscrypt-openjdk-uber-2.5.2.jar
 *.apk
 
 # 本地签名材料（切勿提交）

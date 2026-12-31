@@ -1,6 +1,7 @@
 package com.jkc.remote.simple;
 
 import android.graphics.Rect;
+import android.hardware.display.VirtualDisplay;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
@@ -48,7 +49,8 @@ public final class Server {
         try { allowHiddenApis(); } catch (Throwable ignored) {}
         try { Looper.prepareMainLooper(); } catch (Throwable ignored) {}
         log("simple server port=" + port + " touchPort=" + (port + 1)
-                + " sdk=" + Build.VERSION.SDK_INT + " device=" + Build.MANUFACTURER + " " + Build.MODEL);
+                + " sdk=" + Build.VERSION.SDK_INT + " release=" + Build.VERSION.RELEASE
+                + " device=" + Build.MANUFACTURER + " " + Build.MODEL);
 
         try { TouchServer.startAsync(port + 1); } catch (Throwable t) { log("touch start failed", t); }
         try { serve(port); } catch (Throwable t) { log("fatal", t); }
@@ -113,6 +115,49 @@ public final class Server {
         Class<?> stub = Class.forName(iface + "$Stub");
         return stub.getMethod("asInterface", IBinder.class).invoke(null, b);
     }
+
+    /**
+     * Android 14/15/16+ 的镜像虚拟显示：DisplayManager 的静态隐藏方法
+     * createVirtualDisplay(name, width, height, displayIdToMirror, surface)，
+     * 需要 shell 权限 CAPTURE_VIDEO_OUTPUT（adb shell 自带）。
+     * Android 15 已删除 SurfaceControl.createDisplay 等静态方法，所以 14+ 优先走这里。
+     */
+    private static VirtualDisplay createMirrorDisplay(int w, int h, Surface surface) throws Exception {
+        Class<?> dm = Class.forName("android.hardware.display.DisplayManager");
+        Method m = dm.getMethod("createVirtualDisplay",
+                String.class, int.class, int.class, int.class, Surface.class);
+        Object vd = m.invoke(null, "jkc-simple", w, h, 0, surface);
+        if (vd == null) throw new IOException("DisplayManager.createVirtualDisplay 返回 null");
+        return (VirtualDisplay) vd;
+    }
+
+    private static String describe(Throwable t) {
+        if (t == null) return "null";
+        if (t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null) t = t.getCause();
+        String m = t.getMessage();
+        String n = t.getClass().getSimpleName();
+        return m == null || m.length() == 0 ? n : n + ": " + m;
+    }
+
+    /** 镜像虚拟显示方法只在 Android 14+ 存在；低版本直接走 SurfaceControl，避免无谓失败日志。 */
+    private static boolean hasMirrorDisplayApi() {
+        try {
+            Class.forName("android.hardware.display.DisplayManager").getMethod("createVirtualDisplay",
+                    String.class, int.class, int.class, int.class, Surface.class);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 编码器候选：全部显式给出码率（部分 EMUI/OMX 编码器缺码率会直接 configure 失败）。 */
+    private static final String[] ENCODER_MODES = {
+            "CBR-8M-essential-60fps",
+            "CBR-8M-baseline-60fps",
+            "CBR-60M-high-60fps",
+            "CBR-8M-high-60fps",
+            "CBR-8M-default-30fps"
+    };
 
     private static IBinder createDisplay() throws Exception {
         Class<?> sc = Class.forName("android.view.SurfaceControl");
@@ -180,6 +225,7 @@ public final class Server {
         boolean baseKnown;
         MediaCodec codec;
         IBinder display;
+        VirtualDisplay virtualDisplay;
 
         Session(Socket socket) throws IOException {
             this.socket = socket;
@@ -240,13 +286,33 @@ public final class Server {
                 displayChangePending = false;
                 boolean restart;
                 try {
-                    display = createDisplay();
-                    // v0.1.2 修复：华为 OMX 编码器缺 KEY_I_FRAME_INTERVAL 会直接 configure 报 0x80001001。
-                    codec = createEncoder(width, height, display, layerStack);
-                    log("encoder started " + codec.getName() + " " + width + "x" + height);
+                    Throwable mirrorErr = null;
+                    if (hasMirrorDisplayApi()) {
+                        try {
+                            codec = createMirrorEncoder(width, height);
+                            log("encoder started " + codec.getName() + " " + width + "x" + height + " via DisplayManager mirror");
+                        } catch (Throwable me) {
+                            mirrorErr = me;
+                            codec = null;
+                            releaseVirtualDisplay();
+                            log("DisplayManager mirror unavailable, fallback SurfaceControl: " + describe(me));
+                        }
+                    }
+                    if (codec == null) {
+                        try {
+                            display = createDisplay();
+                            codec = createEncoder(width, height, display, layerStack);
+                            log("encoder started " + codec.getName() + " " + width + "x" + height + " via SurfaceControl");
+                        } catch (Throwable se) {
+                            throw new IOException("创建虚拟显示/编码器失败: "
+                                    + (mirrorErr == null ? "" : "DisplayManager=" + describe(mirrorErr) + "; ")
+                                    + "SurfaceControl=" + describe(se));
+                        }
+                    }
                     sendConfig();
                     restart = encodeLoop();
                 } finally {
+                    releaseVirtualDisplay();
                     try { if (codec != null) codec.stop(); } catch (Throwable ignored) {}
                     try { if (codec != null) codec.release(); } catch (Throwable ignored) {}
                     codec = null;
@@ -258,6 +324,53 @@ public final class Server {
                 if (!alive || !restart) break;
                 try { Thread.sleep(80L); } catch (InterruptedException ignored) {}
                 applyDisplaySpec(getDisplaySpec());
+            }
+        }
+
+        /** Android 14+：先启动编码器拿到输入 Surface，再用 DisplayManager 创建自动镜像虚拟显示。 */
+        MediaCodec createMirrorEncoder(int width, int height) throws Exception {
+            // 方法不存在（Android 13 及以下）立刻抛出，让调用方快速回退 SurfaceControl。
+            Class.forName("android.hardware.display.DisplayManager").getMethod("createVirtualDisplay",
+                    String.class, int.class, int.class, int.class, Surface.class);
+            Throwable last = null;
+            for (int mode = 0; mode < ENCODER_MODES.length; mode++) {
+                MediaCodec c = null;
+                Surface inputSurface = null;
+                VirtualDisplay vd = null;
+                String step = "create";
+                try {
+                    MediaFormat fmt = buildFormat(width, height, mode);
+                    c = MediaCodec.createEncoderByType("video/avc");
+                    step = "configure";
+                    c.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                    step = "createInputSurface";
+                    inputSurface = c.createInputSurface();
+                    step = "start";
+                    c.start();
+                    step = "createVirtualDisplay";
+                    vd = createMirrorDisplay(width, height, inputSurface);
+                    virtualDisplay = vd;
+                    log("encoder started via " + ENCODER_MODES[mode]);
+                    return c;
+                } catch (Throwable t) {
+                    last = t;
+                    log("mirror encoder failed via " + ENCODER_MODES[mode] + "@" + step + ": " + describe(t));
+                    if (vd != null) try { vd.release(); } catch (Throwable ignored) {}
+                    if (inputSurface != null) try { inputSurface.release(); } catch (Throwable ignored) {}
+                    if (c != null) {
+                        try { c.stop(); } catch (Throwable ignored) {}
+                        try { c.release(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+            throw new IOException("DisplayManager mirror all encoder configs failed, last=" + describe(last));
+        }
+
+        void releaseVirtualDisplay() {
+            VirtualDisplay vd = virtualDisplay;
+            virtualDisplay = null;
+            if (vd != null) {
+                try { vd.release(); } catch (Throwable ignored) {}
             }
         }
 
@@ -339,6 +452,7 @@ public final class Server {
         void closeQuietly() {
             alive = false;
             try { socket.close(); } catch (Throwable ignored) {}
+            releaseVirtualDisplay();
             try { if (codec != null) codec.stop(); } catch (Throwable ignored) {}
             try { if (codec != null) codec.release(); } catch (Throwable ignored) {}
             codec = null;
@@ -350,14 +464,8 @@ public final class Server {
     }
 
     private static MediaCodec createEncoder(int width, int height, IBinder display, int layerStack) throws Exception {
-        String[] names = {
-                "auto-default(no bitrate)",
-                "auto-CQ-quality90(no bitrate)",
-                "proven-CBR-high-8M",
-                "proven-CBR-8M"
-        };
         Throwable last = null;
-        for (int mode = 0; mode < names.length; mode++) {
+        for (int mode = 0; mode < ENCODER_MODES.length; mode++) {
             MediaCodec c = null;
             Surface inputSurface = null;
             String step = "create";
@@ -372,11 +480,11 @@ public final class Server {
                 setDisplaySurface(display, inputSurface, layerStack, width, height);
                 step = "start";
                 c.start();
-                log("encoder started via " + names[mode] + " codec=" + c.getName());
+                log("encoder started via " + ENCODER_MODES[mode] + " codec=" + c.getName());
                 return c;
             } catch (Throwable t) {
                 last = t;
-                log("encoder failed via " + names[mode] + "@" + step + ": " + t);
+                log("encoder failed via " + ENCODER_MODES[mode] + "@" + step + ": " + describe(t));
                 if (inputSurface != null) try { inputSurface.release(); } catch (Throwable ignored) {}
                 if (c != null) {
                     try { c.stop(); } catch (Throwable ignored) {}
@@ -387,30 +495,34 @@ public final class Server {
         throw new IOException("all encoder configs failed, last=" + last);
     }
 
-    /** mode 0/1 不写码率让系统自动；mode 2/3 复用完整版验证过的 CBR 8Mbps 配置（仅作兜底）。 */
+    /**
+     * 5 组编码参数从兼容到稳妥依次尝试：
+     * 0 最精简（仅必要键 + 8Mbps）；1 加 CBR/Baseline；2 完整版验证过的 60M CBR High；
+     * 3 8M High；4 降到 30fps 默认 profile。
+     * 所有模式都显式写入 KEY_BIT_RATE —— 华为 EMUI 10（API 29）等编码器缺码率会在 configure 直接失败。
+     */
     private static MediaFormat buildFormat(int width, int height, int mode) {
         MediaFormat f = new MediaFormat();
         f.setString(MediaFormat.KEY_MIME, "video/avc");
         f.setInteger(MediaFormat.KEY_WIDTH, width);
         f.setInteger(MediaFormat.KEY_HEIGHT, height);
+        int fps = (mode == 4) ? 30 : 60;
+        f.setInteger(MediaFormat.KEY_BIT_RATE, mode == 2 ? 60_000_000 : 8_000_000);
+        f.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         f.setInteger(MediaFormat.KEY_COLOR_FORMAT, 0x7F000789); // COLOR_FormatSurface
-        f.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
         // 极简版没有 request-sync 控制通道；I 帧间隔设 2s，旋转重建解码器/漏首帧时能快速自愈。
         f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+        if (mode == 0) return f;
         tryInt(f, MediaFormat.KEY_PRIORITY, 0);
-        tryFloat(f, MediaFormat.KEY_OPERATING_RATE, 60f);
+        tryFloat(f, MediaFormat.KEY_OPERATING_RATE, (float) fps);
         tryLong(f, MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100000L);
         tryInt(f, "latency", 1);
+        tryInt(f, MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+        tryInt(f, "max-b-frames", 0);
+        tryFloat(f, "max-fps-to-encoder", (float) fps);
         if (mode == 1) {
-            tryInt(f, MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CQ);
-            tryInt(f, "quality", 90);
-        } else if (mode >= 2) {
-            f.setInteger(MediaFormat.KEY_BIT_RATE, 8_000_000);
-            tryInt(f, MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
-            tryInt(f, "max-b-frames", 0);
-            tryFloat(f, "max-fps-to-encoder", 60f);
-        }
-        if (mode == 2) {
+            tryInt(f, MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+        } else if (mode == 2 || mode == 3) {
             tryInt(f, MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh);
             tryInt(f, MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
             tryInt(f, MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709);

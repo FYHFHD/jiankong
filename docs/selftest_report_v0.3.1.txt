@@ -1,0 +1,42 @@
+简控 v0.3.1 自检报告（JVM / 编译 / 打包）
+
+日期：2026-12-31
+
+一、SPAKE2 官方向量（BoringSSL spake25519 fuzz oracle）
+- 向量：tests/jvm/vectors.tsv.gz（512 条）
+- 实现：AdbSpake2.java + third_party/curve25519-elisabeth
+- 结果：SPAKE2 oracle vectors: 512/512
+
+二、JVM 端到端自检 tests/jvm/src/jvmtest/JvmSelfTest.java（34/34 PASS）
+环境：JDK 17 + Conscrypt 2.5.2（JVM 测试桩 android.net.ssl.SSLSockets 转发 Conscrypt.exportKeyingMaterial）
+v0.3.0 的 29 项全部保留并通过，v0.3.1 新增/调整 5 项如下：
+- 传统明文 5555 首次连接会在指定 plainKeyFile 路径创建持久密钥文件（>1000B）
+- 传统明文 5555 首次连接走 AUTH_SIGNATURE（256B）+ AUTH_RSAPUBLICKEY（701B，base64+NUL）两轮授权，连接成功且非 TLS
+- 已授权场景：目标机只发一个 AUTH token，客户端用持久密钥回 AUTH_SIGNATURE（256B）
+- Mock adbd 验签通过后直接回 A_CNXN（不再发第二个 token / 不再要求公钥授权），SelfAdb 连接成功且 banner=device::plain
+- 连接后再次 AdbCrypto.loadTlsKey(plainKeyFile)，modulus 与初始持久密钥相同（密钥文件复用、未重新生成）
+（注：pair/TLS 无线调试路径测试改用新构造 SelfAdb(listener, tlsKeyFile) 不传 plainKeyFile，首次明文探测用临时密钥，不污染/不依赖 jkc_adb_key.bin；配对后重连仍成功，错误配对码仍被拒绝。）
+输出：SUMMARY passed=34 failed=0
+
+三、Android 14 / 15 / 16 编译检查
+- 客户端（client/src + third_party/curve25519-elisabeth/src）：android-34 PASS；android-35 PASS；android-36 PASS
+- 服务端（server/src）：android-34 PASS；android-35 PASS；android-36 PASS
+- Android 14/15 源码级兼容检查见 docs/android14_15_compatibility_v0.3.0.md（v0.3.1 服务端未改）。
+
+四、APK 产物检查
+- 构建命令：JAVA_HOME=jdk-17.0.13+11 ANDROID_JAR=android-36/android.jar BUILD_TOOLS=36.0.0 KS=jkc-mod.keystore KS_PASS=... KEY_ALIAS=jkcmod KEY_PASS=... bash scripts/build.sh（退出码 0）
+- 简控-v0.3.1.apk：140539 bytes
+- SHA-256：62431da0138c591d8f9fb841ec7cd20248c2d10da5913ffc3a955ff3d125b513
+- classes.dex：84864 bytes，SHA-256 21c1e14aae208e5fb693f8dc889defb7617c4f243115c8d2586d11bd577b76bb（APK 内一致）
+- assets/jkc_simple_server.dex：18648 bytes，SHA-256 1b756e2d02c7ca9397762a6c7023a37643b54ae1ddb05941346745bc71954086（APK 内一致，与 v0.3.0 相同）
+- aapt dump badging：package com.jkc.remote.simple，versionCode 13，versionName 0.3.1，sdkVersion 24，targetSdkVersion 28，uses-permission INTERNET，label 简控
+- apksigner verify：v2=true、v3=true、v1=false、1 signer，证书 SHA-256 6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9（与 v0.2.0/v0.3.0 相同）
+- APK 文件数 16，无 lib/ 目录
+- 干净复现：把 简控-v0.3.1-源码.zip 解压到空目录重跑 scripts/build.sh，得到字节完全一致的 APK（SHA-256 同为 62431da0138c591d8f9fb841ec7cd20248c2d10da5913ffc3a955ff3d125b513）
+
+五、未执行（需真机确认）
+- 横屏游戏打开/退出后的画面尺寸恢复（onConfigurationChanged + 全局布局 + 延迟重算）与沉浸式全屏显示效果
+- 沉浸式全屏在挖孔/刘海屏、横屏、输入法弹出时的观感
+- 传统 5555 首次授权勾选“一律允许/始终允许”后的免重复授权效果（不同厂商 ROM 的 adbd 可能策略不同）
+- Android 14/15 真机 DisplayManager 镜像虚拟显示与编码器路径
+- 真实 Android 11+ 设备无线调试随机端口配对

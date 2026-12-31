@@ -1,0 +1,50 @@
+[1/3] 编译客户端（不含 MainActivity）+ JVM 测试桩...
+[2/3] 运行 JvmSelfTest（29 项）...
+PASS HKDF-SHA256 RFC5869 TC1
+PASS AES-128-GCM roundtrip 8192B
+PASS AES-128-GCM tamper rejected
+PASS TLS key persisted (1216B)
+PASS self-signed cert alg
+PASS cert public key matches
+PASS cert self-issued CN=CN=jiankong
+PASS second load reuses same key
+PASS auth payload 700 b64 + NUL
+PASS pair payload name suffix len=710
+PASS Android RSAPublicKey encoded 524B
+PASS fit portrait 1080x2336 in 1080x2400 => 1080x2336
+PASS fit landscape 2336x1080 in 2400x1080 => 2336x1080
+PASS fit 1920x1080 in 2340x1080 keeps 16:9, no stretch
+PASS fit square upscales to 1080x1080 centered
+PASS rotation transient preserves aspect 1080x608
+PASS not connected fills container
+PASS place no cutout centers 1080x2336 in 1080x2400
+PASS place portrait top cutout 80 keeps video below camera, full height: [3, 80, 1073, 2320]
+PASS place landscape left cutout 90 fits safe area
+PASS place invalid overlapping cutout falls back to full screen
+PASS fullPlace portrait covers 1080x2400 edge-to-edge incl cutout: [-15, 0, 1110, 2401]
+PASS fullPlace landscape covers 2400x1080 edge-to-edge: [0, -15, 2401, 1110]
+PASS fullPlace 16:9 stays fitCenter, no heavy crop
+PASS fullPlace 16:9 portrait stays fitCenter
+PASS fullPlace not connected fills screen
+PASS mock pair server no error
+PASS pair created persistent key file
+PASS server received client pairPayload
+PASS server received correct client public key
+  pair statuses: 读取配对密钥，连接 127.0.0.1:38319 ... | TLS 1.3 握手 ... | SPAKE2 密钥交换 ... | 交换配对公钥 ... | 配对成功 | 
+PASS SelfAdb connected via TLS 1.3
+PASS TLS ADB banner
+PASS ADB TLS client cert uses paired key
+PASS mock ADB TLS server no error
+  adb statuses: 检测到 Android 11+ 无线调试 TLS 端口，升级 TLS 1.3… | TLS 1.3 已连接，等待 ADB 认证（已配对设备直接通过）… | 
+PASS wrong 6-digit code rejected: 配对码错误或配对会话已失效
+PASS plain ADB 5555 creates persistent key file on first connect
+PASS plain ADB 5555 first-connect path works (persisted key, AUTH_SIGNATURE then AUTH_RSAPUBLICKEY)
+PASS AUTH_RSAPUBLICKEY payload format (base64+NUL, same as v0.2.0)
+PASS mock plain ADB server no error
+PASS plain ADB persistent key sends AUTH_SIGNATURE first
+PASS plain ADB 5555 persistent key accepted in one signature round (no repeated auth)
+PASS plain ADB key file reused, not regenerated
+PASS mock plain persistent server no error
+SUMMARY passed=43 failed=0
+[3/3] 运行 SPAKE2 BoringSSL oracle 向量（512 条）...
+SPAKE2 oracle vectors: 512/512
