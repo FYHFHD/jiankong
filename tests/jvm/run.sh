@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 简控 v0.3.7 JVM 自检：配对/TLS/明文 ADB/等比适配 + SPAKE2 512 条官方向量
+# 简控 v0.3.8 JVM 自检：配对/TLS/明文 ADB/等比适配 + SPAKE2 512 条官方向量
 # 用法：JAVA_HOME=/path/to/jdk17 bash tests/jvm/run.sh
 # 可选：CONSCRYPT_JAR=/path/to/conscrypt-openjdk-uber-2.5.2.jar（不设则自动下载到 tests/jvm/）
 set -e

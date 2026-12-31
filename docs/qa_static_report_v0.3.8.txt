@@ -1,0 +1,34 @@
+简控 v0.3.8 静态核对报告
+========================
+日期：2026-12-31
+
+1) 服务端 60fps 屏蔽（Android 9 海信 VIDAA 电视）
+- Server.java 存在 looksLikeTv()：检查 ro.build.characteristics 含 tv，或 MODEL/DEVICE/PRODUCT/BOARD/HARDWARE/ro.product.category/ro.product.brand 含 vidaa/bravia/androidtv/smarttv 或 *_tv / 结尾 tv。
+- 用户日志 device=hisense VIDAA_TV sdk=28 → Build.MODEL 命中 "VIDAA_TV"（endsWith/contains "_tv"），tvLike=true。
+- buildAttempts(): `boolean can60 = !tvLike && Build.VERSION.SDK_INT >= 29;`；fpsUpper < 55 时仍会置 false。
+- 方案：电视 / sdk<=28 / fpsUpper<55 时不生成任何 60fps 候选，首候选为 CBR-8M-essential-30fps。
+- 日志新增：`encoder plan tvLike=<bool> sdk=<int> default=<codec> fpsUpper=<val> can60=<bool>`。
+
+2) SurfaceControl 虚拟显示顺序
+- startSurfaceAttempt(): newEncoder → configure → createInputSurface → start → codec=c → createDisplay → setDisplaySurface(投影 + layerStack)。
+- 与 AOSP Android 9 platform/frameworks/av/cmds/screenrecord/screenrecord.cpp 对照：prepareEncoder 为 configure → createInputSurface → start；prepareVirtualDisplay 为 createDisplay(name,false) → setDisplaySurface → setDisplayProjection → setDisplayLayerStack。
+
+3) 客户端首帧关键帧缓存
+- MainActivity 新增字段 pendingKeyFrame / pendingKeyPts / pendingKeyFlags。
+- readFrameToDecoder(): decoder==null 且收到 BUFFER_FLAG_KEY_FRAME 且 dataLen<=8MB 时，将整帧读入 pendingKeyFrame 而不是丢弃。
+- startDecoderIfReady(): d.start(); decoder=d; queueConfigFrame(csd); 若 pendingKeyFrame!=null 则清空并 queueArrayFrame(d, k, pts, flags)；日志含 "(queued first keyframe NB)"。
+- S_CONFIG 到达时清空 csd 与 pendingKeyFrame；closeConnection() 清空 pendingKeyFrame。
+
+4) 保留项核对
+- v0.3.7 运行期编码回退（dequeue 异常 / 4s 无帧 → 尝试下一候选）保留。
+- 24 字节 S_CONFIG（编码宽高 + 触控宽高）与客户端 16/24 兼容保留。
+- 60fps 设备（非电视、SDK>=29、fpsUpper>=55）仍保留 60fps 候选顺序。
+- 标准 ADB 签名 / 持久密钥代码未改动。
+
+5) 产物
+- APK：versionCode=20 versionName=0.3.8，包名 com.jkc.remote.simple，minSdk 24 / targetSdk 28，权限仅 INTERNET。
+- APK 大小：152,827 字节；SHA-256：712ddf21673d3e09b346ea2f952c5f52edf9120915e4791ef160232783be46c8。
+- build/classes.dex：99,112 字节；SHA-256：59e09a9e413af2e593add68316d89686ea54c1e994aea1797b9c836e3fb026a9。
+- client/assets/jkc_simple_server.dex：22,420 字节；SHA-256：8b95b276d05acdb3e29128270874e0c3476bb76c86e774e3ef177b3651244761。
+- 签名证书 SHA-256：6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9（与 v0.2.0–v0.3.7 一致）。
+- 未真机实测：无海信 VIDAA 电视 / Android 9 真机。

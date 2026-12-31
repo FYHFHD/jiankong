@@ -172,17 +172,46 @@ public final class Server {
     private static final String SW_AVC_OMX = "OMX.google.h264.encoder";
     private static final String SW_AVC_C2 = "c2.android.avc.encoder";
 
+    private static String sysprop(String key) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Method m = sp.getMethod("get", String.class);
+            Object v = m.invoke(null, key);
+            return v == null ? null : String.valueOf(v);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** 电视/盒子（VIDAA、BRAVIA、Android TV 等）：其 H.264 硬件编码器常虚标 60fps，实际 1080p60 一启动就进错误态。 */
+    private static boolean looksLikeTv() {
+        String chars = sysprop("ro.build.characteristics");
+        if (chars != null && chars.toLowerCase().contains("tv")) return true;
+        String[] vals = {Build.MODEL, Build.DEVICE, Build.PRODUCT, Build.BOARD, Build.HARDWARE,
+                sysprop("ro.product.category"), sysprop("ro.product.brand")};
+        for (String v : vals) {
+            if (v == null) continue;
+            String s0 = v.toLowerCase();
+            if (s0.contains("vidaa") || s0.contains("bravia") || s0.contains("androidtv")
+                    || s0.contains("smarttv") || s0.contains("_tv") || s0.endsWith("tv")) return true;
+        }
+        return false;
+    }
+
     /**
      * 生成本次会话的编码候选：
-     * 1. 默认编码器原分辨率：编码器能力只到 30fps（很多 Android 9 电视）时跳过 60fps 组，直接从 30fps 开始；
-     * 2. 30fps 精简/基线/完整（60fps 失败后的运行期回退）；
+     * 0. 电视 / Android 9 及以下 / 编码器能力不足 55fps：完全跳过 60fps 组，直接从 30fps 开始（v0.3.8：电视虚标 60fps，60fps 一启动就 dequeue IllegalStateException）；
+     * 1. 手机等支持 60fps 的设备：60fps 优先，失败后自动落到 30fps；
+     * 2. 30fps 精简/基线/完整；
      * 3. 默认编码器 720p 30fps（原分辨率硬件编码器不可用时的兜底，画面比例不变）；
      * 4. 软件 H.264 编码器 1080p/720p（OMX.google / Codec2，硬件编码器全部失败时）。
      */
     private static List<EncAttempt> buildAttempts(int w, int h) {
         ArrayList<EncAttempt> list = new ArrayList<EncAttempt>();
         String defaultCodec = null;
-        boolean can60 = true;
+        Double fpsUpper = null;
+        boolean tvLike = looksLikeTv();
+        boolean can60 = !tvLike && Build.VERSION.SDK_INT >= 29;
         try {
             MediaCodecList mcl = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
             defaultCodec = mcl.findEncoderForFormat(MediaFormat.createVideoFormat("video/avc", w, h));
@@ -195,10 +224,15 @@ public final class Server {
                         : info.getCapabilitiesForType("video/avc").getVideoCapabilities();
                 if (vc != null) {
                     Range<Double> rates = vc.getSupportedFrameRatesFor(w, h);
-                    if (rates != null && rates.getUpper() != null && rates.getUpper() < 55.0) can60 = false;
+                    if (rates != null && rates.getUpper() != null) {
+                        fpsUpper = rates.getUpper();
+                        if (fpsUpper < 55.0) can60 = false;
+                    }
                 }
             }
         } catch (Throwable ignored) {}
+        log("encoder plan tvLike=" + tvLike + " sdk=" + Build.VERSION.SDK_INT
+                + " default=" + defaultCodec + " fpsUpper=" + fpsUpper + " can60=" + can60);
         if (can60) {
             list.add(new EncAttempt(null, 0, 0, "CBR-8M-essential-60fps"));
             list.add(new EncAttempt(null, 0, 1, "CBR-8M-baseline-60fps"));
@@ -492,15 +526,13 @@ public final class Server {
 
         /**
          * Android 9/10 等：SurfaceControl 虚拟显示 + 编码器输入 Surface。
-         * 先 start 编码器再挂虚拟显示（与 AOSP screenrecord 一致），避免个别 OMX 编码器在 start 前
-         * 被挂上 Surface 后首帧直接进入错误态。
+         * v0.3.8：完全按 AOSP Android 9 screenrecord 的顺序——configure → createInputSurface → start →
+         * createDisplay → setDisplaySurface/projection/layerStack；虚拟显示在 start 之后才创建。
          */
         void startSurfaceAttempt(EncAttempt at, int ew, int eh) throws Exception {
-            String step = "createDisplay";
+            String step = "createCodec";
             MediaCodec c = null;
             try {
-                display = createDisplay();
-                step = "createCodec";
                 c = newEncoder(at.codec);
                 step = "configure";
                 c.configure(buildFormat(ew, eh, at.mode), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
@@ -509,6 +541,9 @@ public final class Server {
                 step = "start";
                 c.start();
                 codec = c;
+                // 与 AOSP Android 9 screenrecord 完全一致：start 之后才 createDisplay / 挂 Surface / 投影 / layerStack。
+                step = "createDisplay";
+                display = createDisplay();
                 step = "setDisplaySurface";
                 setDisplaySurface(display, inputSurface, layerStack, displayW, displayH, ew, eh);
             } catch (Throwable t) {

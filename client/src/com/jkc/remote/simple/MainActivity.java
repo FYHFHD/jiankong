@@ -150,6 +150,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private volatile Socket touchSocket;
     private volatile MediaCodec decoder;
     private volatile byte[] csd;
+    /** 解码器尚未就绪时先缓存的关键帧（首个 IDR），解码器启动后立即喂入，避免首帧被丢导致开场黑屏到下一个 I 帧（2 秒）。 */
+    private volatile byte[] pendingKeyFrame;
+    private volatile long pendingKeyPts;
+    private volatile int pendingKeyFlags;
     private volatile String lastServerLine = "";
     private int lastRequestedOrientation = -1;
 
@@ -169,7 +173,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (lastIp.length() > 0) ipEdit.setText(lastIp);
         if (lastPort.length() > 0) portEdit.setText(lastPort);
         if (lastPairPort.length() > 0) pairPortEdit.setText(lastPairPort);
-        logEvent("简控 v0.3.7 启动：控制端 Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
+        logEvent("简控 v0.3.8 启动：控制端 Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
         File legacyPlainKey = new File(getFilesDir(), LEGACY_PLAIN_KEY_FILE);
         if (legacyPlainKey.exists() && legacyPlainKey.delete()) {
             logEvent("已清理旧版 5555 密钥文件（v2 起统一用标准 ADB 签名）");
@@ -269,7 +273,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         statusText = new TextView(this);
         statusText.setTextColor(Color.WHITE);
         statusText.setTextSize(13);
-        statusText.setText("简控 v0.3.7：连接 + 显示 + 触控\n"
+        statusText.setText("简控 v0.3.8：连接 + 显示 + 触控\n"
                 + "Android 11+ 无线调试：填配对端口+6位配对码点“配对”（只需一次）；连接端口会自动发现/回填，也可点“扫描 ADB 设备”\n"
                 + "长按此处看日志（约3秒）；传统 5555 首次勾选“一律允许/始终允许”并点“允许”后免重复授权");
         statusText.setLongClickable(true);
@@ -1179,6 +1183,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     touchW = tw;
                     touchH = th;
                     csd = null;
+                    pendingKeyFrame = null;
                     boolean first = !connected;
                     String sizeText = w + "x" + h + ((tw != w || th != h) ? "（触控 " + tw + "x" + th + "）" : "");
                     Log.i(TAG, "config " + sizeText + " rot=" + rot + (first ? "" : " (rotation)"));
@@ -1235,12 +1240,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if (d != null) queueConfigFrame(d, c);
             return;
         }
+        boolean key = (flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
         MediaCodec d = decoder;
         if (d == null) {
-            skipFully(in, dataLen);
+            // 解码器还没建好：保留首个关键帧，等 startDecoderIfReady 后立刻喂入，避免开场黑屏等到 2 秒后的下一个 I 帧。
+            if (key && dataLen > 0 && dataLen <= 8 * 1024 * 1024) {
+                byte[] k = new byte[dataLen];
+                in.readFully(k);
+                pendingKeyFrame = k;
+                pendingKeyPts = ptsUs;
+                pendingKeyFlags = flags;
+            } else {
+                skipFully(in, dataLen);
+            }
             return;
         }
-        boolean key = (flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
         int idx;
         try {
             idx = d.dequeueInputBuffer(key ? 50L * 1000L : 0L);
@@ -1284,6 +1298,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
+    private void queueArrayFrame(MediaCodec d, byte[] data, long ptsUs, int flags) {
+        try {
+            int idx = d.dequeueInputBuffer(50L * 1000L);
+            if (idx < 0) return;
+            ByteBuffer ib = d.getInputBuffer(idx);
+            if (ib == null || ib.capacity() < data.length) {
+                d.queueInputBuffer(idx, 0, 0, ptsUs, 0);
+                return;
+            }
+            ib.clear();
+            ib.put(data);
+            d.queueInputBuffer(idx, 0, data.length, ptsUs, flags);
+        } catch (Throwable t) {
+            Log.w(TAG, "queue cached keyframe failed: " + t);
+        }
+    }
+
     private void queueConfigFrame(MediaCodec d, byte[] c) {
         try {
             int idx = d.dequeueInputBuffer(50L * 1000L);
@@ -1315,7 +1346,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             decoder = d;
             byte[] c = csd;
             if (c != null) queueConfigFrame(d, c);
-            Log.i(TAG, "decoder started " + d.getName() + " " + videoW + "x" + videoH + " (minimal config)");
+            byte[] k = pendingKeyFrame;
+            if (k != null) {
+                pendingKeyFrame = null;
+                queueArrayFrame(d, k, pendingKeyPts, pendingKeyFlags);
+            }
+            Log.i(TAG, "decoder started " + d.getName() + " " + videoW + "x" + videoH
+                    + (k != null ? " (queued first keyframe " + k.length + "B)" : " (minimal config)"));
             final MediaCodec dd = d;
             Thread t = new Thread(new Runnable() {
                 @Override public void run() { drainLoop(dd); }
@@ -1520,6 +1557,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         touchW = 0;
         touchH = 0;
         csd = null;
+        pendingKeyFrame = null;
         touchQueue.clear();
         ui.post(new Runnable() {
             @Override public void run() { scheduleSurfaceLayout(); }
