@@ -1,0 +1,47 @@
+简控 v0.3.7 静态 QA 报告
+=======================
+构建日期：2026-12-31
+构建环境：JDK 17.0.13+11，android-36 android.jar，build-tools 36.0.0（aapt/apksigner/zipalign/d8）
+
+1. 源码编译
+- server/src 全部 Java（Server.java / TouchServer.java）编译通过（-source 8 -target 8，android-36）。
+- client/src + third_party/curve25519-elisabeth 全部编译通过。
+- scripts/build.sh 全流程 5/5 通过。
+
+2. 编码回退逻辑静态核对
+- buildAttempts() 按 MediaCodecList 查询默认编码器支持帧率：上限 < 55fps 时跳过 60fps 的 4 组，直接 30fps。
+- 候选包含：默认编码器 30fps essential/baseline/default、720p essential/baseline、软件编码器（OMX.google.h264.encoder / c2.android.avc.encoder）原分辨率与 720p。
+- encodeLoop() 中 dequeueOutputBuffer 抛异常不再结束会话，返回 ENC_FAILED；run() 清理当前 codec/display 后继续下一候选。
+- 4 秒无任何编码帧（gotFrame=false）判定候选失败并回退。
+- sendConfig() 失败 / sendPacket IOException 才判定 socket 断开（ENC_SOCKET_DEAD / alive=false）。
+- 试过候选全部失败才打印 "all encoder configs failed for <w>x<h>, closing session" 并退出会话。
+
+3. Android 9 SurfaceControl 细节
+- createDisplay(name, false)：secure=false，符合 AOSP screenrecord。
+- startSurfaceAttempt：createDisplay -> createCodec -> configure -> createInputSurface -> start -> setDisplaySurface。
+- setDisplayProjection(display, 0, Rect(0,0,layerW,layerH), Rect(0,0,surfaceW,surfaceH))：
+  layerW/H = displayW/displayH（目标机原始分辨率），surfaceW/H = encW/encH。
+- 720p 计算：scaledSize(1920,1080,1280) = [1280,720]（8 对齐）；scaledSize(1080,2340,1280) = [592,1280]。
+- 触控坐标、S_CONFIG 协议：服务端 24 字节（magic, encW, encH, rotation, touchW, touchH），客户端 len==16 或 len==24 均接受；handleTouch 用 touchW/touchH 映射。
+
+4. 客户端显示适配
+- ViewportFit 新增测试通过：2400x1080 下 1920x1080 与 1280x720 均返回 {240,0,1920,1080}；1600x1000 下 1920x1080 返回 {0,50,1600,900}（fitCenter 16:9，不拉伸）。
+- FitFrameLayout 在 onMeasure/onLayout 按当前根尺寸重算；S_CONFIG 更新后 post scheduleSurfaceLayout。
+
+5. APK 产物
+- 文件：简控-v0.3.7.apk
+- 大小：148,731 字节
+- SHA-256：16e2619ae60e60afd3cc53b6d4a1dba1064439b564696d8a86cabf720c2de251
+- aapt dump badging：package com.jkc.remote.simple，versionCode=19，versionName=0.3.7，minSdk 24，targetSdk 28，uses-permission 仅 INTERNET，application-label 简控。
+- apksigner verify：v2=true，v3=true，v1=false；签名证书 SHA-256 6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9（与 v0.2.0–v0.3.6 相同）。
+- APK 16 个文件，无 lib/ 目录；assets/jkc_simple_server.dex = 21,536 字节，SHA-256 05c423dd3a7c292cec4bf49ae84f1ae6419e6cbf6fbbdd8b8397e64d7b4b3e33；classes.dex = 98,600 字节，SHA-256 1eb1cb8ef617372a075997790e2356ebbb95835b7008e553435a7e5e11795dcb。
+- 解包核对 APK 内 assets/jkc_simple_server.dex 与 classes.dex 哈希与构建产物一致。
+
+6. JVM 测试
+- tests/jvm/run.sh：SUMMARY passed=50 failed=0；SPAKE2 oracle vectors: 512/512。
+- 详见 docs/selftest_report_v0.3.7.txt。
+
+7. 明确未验证项
+- 未在 Android 9 电视（75 寸 1920x1080 / OMX.MS.AVC.Encoder）或任何 Android 真机/模拟器上运行。
+- 因此以下结论未经真机证实：该电视最终成功的编码候选、实际帧率/流畅度、720p 软/硬编码可用性、真实电视画面观感。
+- 没有修改 ADB 认证代码；v0.3.6 的 50 项 JVM 测试中 ADB 签名相关项仍全部通过。

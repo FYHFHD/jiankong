@@ -121,6 +121,10 @@ public class JvmSelfTest {
                 "fullPlace landscape covers 2400x1080 edge-to-edge: " + Arrays.toString(fl));
         check(Arrays.equals(ViewportFit.fullPlace(2400, 1080, 1920, 1080),
                 new int[]{240, 0, 1920, 1080}), "fullPlace 16:9 stays fitCenter, no heavy crop");
+        check(Arrays.equals(ViewportFit.fullPlace(2400, 1080, 1280, 720),
+                new int[]{240, 0, 1920, 1080}), "fullPlace 720p fallback keeps same 16:9 rect (no jump)");
+        check(Arrays.equals(ViewportFit.fullPlace(1600, 1000, 1920, 1080),
+                new int[]{0, 50, 1600, 900}), "fullPlace TV 16:9 on 16:10 tablet fitCenter, no stretch");
         check(Arrays.equals(ViewportFit.fullPlace(1080, 2400, 1080, 1920),
                 new int[]{0, 240, 1080, 1920}), "fullPlace 16:9 portrait stays fitCenter");
         check(Arrays.equals(ViewportFit.fullPlace(1080, 2400, 0, 0),

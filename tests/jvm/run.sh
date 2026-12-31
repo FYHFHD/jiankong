@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 简控 v0.3.6 JVM 自检：配对/TLS/明文 ADB/等比适配 + SPAKE2 512 条官方向量
+# 简控 v0.3.7 JVM 自检：配对/TLS/明文 ADB/等比适配 + SPAKE2 512 条官方向量
 # 用法：JAVA_HOME=/path/to/jdk17 bash tests/jvm/run.sh
 # 可选：CONSCRYPT_JAR=/path/to/conscrypt-openjdk-uber-2.5.2.jar（不设则自动下载到 tests/jvm/）
 set -e
@@ -20,7 +20,7 @@ echo "[1/3] 编译客户端（不含 MainActivity）+ JVM 测试桩..."
 "$JAVAC" -encoding UTF-8 -cp "$CONSCRYPT_JAR" -d "$OUT" \
   $(find "$ROOT/client/src/com/jkc/remote/simple" "$ROOT/third_party/curve25519-elisabeth/src" "$HERE/src" -name '*.java' ! -name 'MainActivity.java')
 
-echo "[2/3] 运行 JvmSelfTest（48 项）..."
+echo "[2/3] 运行 JvmSelfTest（50 项）..."
 "$JAVA" --add-opens java.base/java.net=ALL-UNNAMED --add-opens java.base/sun.security.x509=ALL-UNNAMED \
   -cp "$OUT:$CONSCRYPT_JAR" jvmtest.JvmSelfTest
 

@@ -139,6 +139,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private volatile boolean pairing;
     private volatile boolean destroyed;
     private volatile int videoW, videoH;
+    /** 触控坐标系（目标机原始分辨率）；服务端 720p 兜底编码时 videoW/H 会小于它。 */
+    private volatile int touchW, touchH;
 
     private volatile SelfAdb adb;
     private volatile String activeAdbHost = "";
@@ -167,7 +169,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (lastIp.length() > 0) ipEdit.setText(lastIp);
         if (lastPort.length() > 0) portEdit.setText(lastPort);
         if (lastPairPort.length() > 0) pairPortEdit.setText(lastPairPort);
-        logEvent("简控 v0.3.6 启动：控制端 Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
+        logEvent("简控 v0.3.7 启动：控制端 Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
         File legacyPlainKey = new File(getFilesDir(), LEGACY_PLAIN_KEY_FILE);
         if (legacyPlainKey.exists() && legacyPlainKey.delete()) {
             logEvent("已清理旧版 5555 密钥文件（v2 起统一用标准 ADB 签名）");
@@ -267,7 +269,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         statusText = new TextView(this);
         statusText.setTextColor(Color.WHITE);
         statusText.setTextSize(13);
-        statusText.setText("简控 v0.3.6：连接 + 显示 + 触控\n"
+        statusText.setText("简控 v0.3.7：连接 + 显示 + 触控\n"
                 + "Android 11+ 无线调试：填配对端口+6位配对码点“配对”（只需一次）；连接端口会自动发现/回填，也可点“扫描 ADB 设备”\n"
                 + "长按此处看日志（约3秒）；传统 5555 首次勾选“一律允许/始终允许”并点“允许”后免重复授权");
         statusText.setLongClickable(true);
@@ -1154,32 +1156,40 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         t.start();
     }
 
-    /** 读极简协议：S_CONFIG(宽高+旋转) / S_VIDEO(pts+flags+H.264)，数据直接读进解码器输入缓冲。 */
+    /** 读极简协议：S_CONFIG(编码宽高+旋转+触控宽高) / S_VIDEO(pts+flags+H.264)，数据直接读进解码器输入缓冲。 */
     private void readVideoLoop(String host, DataInputStream in) {
         try {
             while (!destroyed && !Thread.currentThread().isInterrupted()) {
                 int type = in.readUnsignedByte();
                 int len = in.readInt();
                 if (len < 0 || len > MAX_PACKET) throw new IOException("bad packet len " + len);
-                if (type == S_CONFIG && len == 16) {
+                if (type == S_CONFIG && (len == 16 || len == 24)) {
                     int magic = in.readInt();
                     int w = in.readInt();
                     int h = in.readInt();
                     int rot = in.readInt();
-                    if (magic != MAGIC || w <= 0 || h <= 0) throw new IOException("bad config");
+                    int tw = w, th = h;
+                    if (len == 24) {
+                        tw = in.readInt();
+                        th = in.readInt();
+                    }
+                    if (magic != MAGIC || w <= 0 || h <= 0 || tw <= 0 || th <= 0) throw new IOException("bad config");
                     videoW = w;
                     videoH = h;
+                    touchW = tw;
+                    touchH = th;
                     csd = null;
                     boolean first = !connected;
-                    Log.i(TAG, "config " + w + "x" + h + " rot=" + rot + (first ? "" : " (rotation)"));
-                    logEvent("目标画面 " + w + "x" + h + " rotation=" + rot);
+                    String sizeText = w + "x" + h + ((tw != w || th != h) ? "（触控 " + tw + "x" + th + "）" : "");
+                    Log.i(TAG, "config " + sizeText + " rot=" + rot + (first ? "" : " (rotation)"));
+                    logEvent("目标画面 " + sizeText + " rotation=" + rot);
                     applyClientOrientationToVideo(w, h, rot);
                     ui.post(new Runnable() {
                         @Override public void run() { scheduleSurfaceLayout(); }
                     });
                     if (first) {
                         connected = true;
-                        postStatus("已连接 " + w + "x" + h);
+                        postStatus("已连接 " + sizeText);
                         startDecoderIfReady();
                         startTouchLoop(host);
                         ui.post(new Runnable() {
@@ -1190,7 +1200,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                             }
                         });
                     } else {
-                        // 目标横竖屏切换：服务端已重建编码器并发来新宽高；客户端按新尺寸重建解码器并跟着转屏。
+                        // 目标横竖屏切换或服务端切换编码兜底：按新宽高重建解码器并刷新布局。
                         releaseDecoder();
                         startDecoderIfReady();
                     }
@@ -1453,6 +1463,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         int vw = surfaceView.getWidth();
         int vh = surfaceView.getHeight();
         if (vw <= 0 || vh <= 0) return true;
+        int tw = touchW > 0 ? touchW : videoW;
+        int th = touchH > 0 ? touchH : videoH;
         int count = event.getPointerCount();
         if (count < 1) return true;
         if (count > 10) count = 10;
@@ -1466,12 +1478,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         bb.putInt(action);
         bb.putInt(count);
         for (int i = 0; i < count; i++) {
-            float fx = event.getX(i) * (float) videoW / vw;
-            float fy = event.getY(i) * (float) videoH / vh;
+            float fx = event.getX(i) * (float) tw / vw;
+            float fy = event.getY(i) * (float) th / vh;
             if (fx < 0f) fx = 0f;
             if (fy < 0f) fy = 0f;
-            if (fx > videoW - 0.01f) fx = videoW - 0.01f;
-            if (fy > videoH - 0.01f) fy = videoH - 0.01f;
+            if (fx > tw - 0.01f) fx = tw - 0.01f;
+            if (fy > th - 0.01f) fy = th - 0.01f;
             bb.putInt(event.getPointerId(i));
             bb.putFloat(fx);
             bb.putFloat(fy);
@@ -1505,6 +1517,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         connected = false;
         videoW = 0;
         videoH = 0;
+        touchW = 0;
+        touchH = 0;
         csd = null;
         touchQueue.clear();
         ui.post(new Runnable() {
