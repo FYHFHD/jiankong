@@ -9,6 +9,7 @@ import android.view.MotionEvent;
 
 import java.io.BufferedInputStream;
 import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
@@ -23,6 +24,7 @@ import java.nio.ByteBuffer;
  *   按键 type=3: [4B action][4B keyCode]
  *   音量 type=4: [4B level][4B max]（客户端按本地音量比例发送，服务端按目标机最大音量等比换算后写 STREAM_MUSIC）
  *   麦克风传音开关 type=5: [4B enabled]（1=开启目标机麦克风采集，0=关闭；不重启视频/触控）
+ *   延迟探测 type=6: [8B seq] → 服务端原样回显 type=7: [8B seq]（控制端统计面板测 RTT，不经过视频通道）
  */
 public final class TouchServer {
     public static final int DEFAULT_PORT = 5557;
@@ -30,6 +32,8 @@ public final class TouchServer {
     private static final byte C_KEY = 3;
     private static final byte C_VOLUME = 4;
     private static final byte C_AUDIO_MIC = 5;
+    private static final byte C_PING = 6;
+    private static final byte S_PONG = 7;
 
     private TouchServer() {}
 
@@ -156,6 +160,7 @@ public final class TouchServer {
             catch (Throwable ignored) {}
             InputInjector injector = new InputInjector();
             DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 512));
+            DataOutputStream out = new DataOutputStream(s.getOutputStream());
             byte[] data = new byte[2048];
             ByteBuffer bb = ByteBuffer.wrap(data);
             int[] ids = new int[10];
@@ -178,6 +183,15 @@ public final class TouchServer {
                     boolean en = bb.getInt() != 0;
                     log("mic switch from client: " + (en ? "ON" : "OFF"));
                     Server.setMicEnabledFromClient(en);
+                    continue;
+                }
+                if (type == C_PING && len >= 8) {
+                    // v0.4.6：原样回显 8B 序号，控制端参数面板用 RTT/2 估算网络延迟。
+                    long seq = bb.getLong();
+                    out.writeByte(S_PONG);
+                    out.writeInt(8);
+                    out.writeLong(seq);
+                    out.flush();
                     continue;
                 }
                 if (type == C_VOLUME && len >= 8) {

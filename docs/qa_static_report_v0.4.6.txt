@@ -1,0 +1,28 @@
+简控 v0.4.6 静态核对报告
+
+一、版本与产物
+- 客户端 AndroidManifest.xml：versionCode=27 / versionName=0.4.6；package com.jkc.remote.simple；minSdk 24 / targetSdk 28；权限 INTERNET + RECORD_AUDIO。
+- aapt dump badging：package name='com.jkc.remote.simple' versionCode='27' versionName='0.4.6'，sdkVersion 24，targetSdkVersion 28。
+- 客户端 APK：简控-v0.4.6.apk，173,378 字节，SHA-256 6e09e0048e78ce0c6860bd874f103f2c8ce6752b65172ec59e572bcb16499107。
+- APK 签名：v2=true / v3=true；证书 SHA-256 6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9（与 v0.2.0–v0.4.5 一致，可直接覆盖安装）。
+- 构建产物：build/classes.dex（116,248 字节，SHA-256 d22aa830c12e7f17356287013e6137576a5ae0860ed57738b5129b1f90ddf42d）；client/assets/jkc_simple_server.dex（30,796 字节，SHA-256 d1a6f64f82e9de9d8ca78b28fa1de4f95205f27a64f807994a956e6b14b81581）；build/jkc_mic_helper.apk（12,432 字节，SHA-256 8e62e816dac102ce54cd82d1ab3ea489475d6a9211e9ae66385ef58430ca7fdc）。
+
+二、v0.4.6 功能静态核对
+- 操控台：navBar 固定宽 126dp，圆角背景 0xCC0B1220/16dp；顶部拖动+隐藏 26dp；3 行网格按钮高度 40dp（返回|主页、多任务|传声关/开、参数关/开整行）；makeDeckButton/setDeckBtnColor/deckBg 使用 GradientDrawable + RippleDrawable。
+- 参数开关：statsVisible 默认从 SharedPreferences stats_on 读取（缺省 false）；唯一入口 statsNavBtn -> setStatsVisible -> updateStatsButton/updateStatsPanelVisibility；断线/隐藏不改变 stats_on。
+- 参数浮窗：statsPanel 半透明圆角卡片，可拖动（statsx/statsy）；statsTickRunnable 仅在 connected && statsVisible 时每 500ms 执行 tickStats()，隐藏/断线移除回调。
+- PING/PONG：客户端 C_PING=6（13 字节：type+len=8+8B seq），TouchServer C_PING 分支原样回显 S_PONG=7；客户端 readPongLoop 读回显，用写出时刻计算 RTT（0.35 平滑），超过 2.5s 计 PING丢。
+- 延迟：decodeEnqueuedAt 在 queueInputBuffer 成功后记录 ptsUs->nanoTime，drainLoop 输出时移除并计算解码耗时（0.15 平滑）；总延迟（估）= RTT/2 + 解码耗时。
+- 码率/数据：readVideoLoop 对各包累计 statTotalBytes、对 S_VIDEO 累计 statVideoBytes、对 S_AUDIO 累计 statAudioBytes；tickStats 用 0.5s 差分算实时总/视频/音频 Mbps，维护峰值与平均，累计 MB 分项显示。
+- 丢包/丢帧：TCP 显示丢包 0；statVideoDrops 统计解码器未就绪跳非关键帧、dequeueInputBuffer<0、输入缓冲不足、queue 异常；statAudioDrops 统计音轨未就绪和音频队列满丢块；statPingsLost 统计 PING 超时。
+- 其他参数：videoFrames 计算接收 FPS；videoW/H、touchW/H、videoRotation*90；audioRate/audioChannels；连接时长；audioPcmQueue.size()。
+- 统计只读：未修改任何传输/解码/音频开关逻辑；v0.4.5 的纯手动传音（无数字静音检测、无自动重启、无看门狗、助手 START_NOT_STICKY）保持原样。
+
+三、构建与测试
+- [PASS] 服务端/客户端/助手 android-36 SDK 编译通过（javac -source 8 -target 8）。
+- [PASS] R8 压缩服务端/客户端通过，生成 build/classes.dex 与 client/assets/jkc_simple_server.dex。
+- [PASS] 麦克风助手 APK 构建、对齐、v2/v3 签名通过并打入客户端 assets。
+- [PASS] 客户端 APK zipalign + apksigner v2/v3 验签通过。
+- [PASS] JVM 自检 50/50。
+- [PASS] SPAKE2 BoringSSL oracle 512/512。
+- [INFO] 未真机实测：当前环境无 Android 真机/模拟器；界面排版、PING RTT、延迟数值、参数刷新需用户真机验证。

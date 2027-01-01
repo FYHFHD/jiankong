@@ -6,8 +6,12 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioManager;
@@ -46,6 +50,7 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.DataInputStream;
 import java.io.File;
@@ -66,8 +71,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Enumeration;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -76,7 +83,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 简控客户端 v0.4.5：连接 + 显示 + 触控 + 麦克风传声（开启后不自动关闭）+ 双向音量同步 + 侧边可拖动三大金刚键 + 跟随目标横竖屏 + 局域网 ADB 扫描
+ * 简控客户端 v0.4.6：连接 + 显示 + 触控 + 麦克风传声（纯手动开关）+ 双向音量同步 + 侧边悬浮操控台（2 列网格）+ 实时参数面板（默认关）+ 跟随目标横竖屏 + 局域网 ADB 扫描
  * + Android 11+ 无线调试随机端口配对（TLS/SPAKE2）+ 智能全屏等比适配（不拉伸）+ 长按日志弹窗（约 3 秒）。
  *
  * 传统 5555：使用 App 私有目录持久化的 ADB 密钥 jkc_adb_key_v2.bin（标准 user@host 注释 + 手工 PKCS#1 SHA1 签名），
@@ -101,6 +108,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final byte C_KEY = 3;
     private static final byte C_VOLUME = 4;
     private static final byte C_AUDIO_MIC = 5;
+    private static final byte C_PING = 6;
+    private static final byte S_PONG = 7;
     private static final int MAX_PACKET = 16 * 1024 * 1024;
     private static final int TOUCH_QUEUE_MAX = 48;
     private static final String REMOTE_DEX = "/data/local/tmp/jkc_simple_server.dex";
@@ -120,7 +129,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private SurfaceView surfaceView;
     private LinearLayout panel;
     private LinearLayout navBar;
+    private LinearLayout statsPanel;
+    private TextView statsBody;
     private TextView navShowBtn;
+    private TextView statsNavBtn;
     private EditText ipEdit, portEdit, pairPortEdit, pairCodeEdit;
     private Button connectBtn, pairBtn;
     private Button scanBtn;
@@ -129,15 +141,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private Switch micSwitch;
     private TextView micNavBtn;
     private volatile boolean micEnabled = false;
+    private volatile boolean statsVisible = false;
     private volatile int activeTargetSdk = -1;
     private TextView statusText;
     private TextView logPopup;
-    private FrameLayout.LayoutParams navLp, navShowLp;
+    private FrameLayout.LayoutParams navLp, navShowLp, statsLp;
     private final ArrayDeque<String> logLines = new ArrayDeque<String>();
     private final Runnable hideLogRunnable = new Runnable() {
         @Override public void run() { if (logPopup != null) logPopup.setVisibility(View.GONE); }
     };
-    private boolean navPlaced, navShowPlaced;
+    private final Runnable statsTickRunnable = new Runnable() {
+        @Override public void run() {
+            if (destroyed || !connected || !statsVisible) return;
+            tickStats();
+            ui.postDelayed(this, 500L);
+        }
+    };
+    private boolean navPlaced, navShowPlaced, statsPlaced;
     private volatile boolean scanning;
     private volatile int scanGen;
     // mDNS：自动发现 Android 11+ 无线调试当前的随机连接端口（配对一次后免重复配对/免手填端口）
@@ -190,6 +210,29 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private volatile long pendingKeyPts;
     private volatile int pendingKeyFlags;
     private volatile String lastServerLine = "";
+    private volatile int videoRotation = 0;
+
+    // ---- v0.4.6 实时参数（只读统计，不参与传输/解码决策）----
+    private volatile long statSessionStartMs = 0L;
+    private volatile long statTotalBytes = 0L;
+    private volatile long statVideoBytes = 0L;
+    private volatile long statAudioBytes = 0L;
+    private volatile long statVideoFrames = 0L;
+    private volatile long statVideoDrops = 0L;
+    private volatile long statAudioDrops = 0L;
+    private volatile long statPingSeq = 0L;
+    private volatile long statPingsLost = 0L;
+    private volatile double statRttMs = -1.0;
+    private volatile double statDecodeMs = -1.0;
+    private volatile double statPeakMbps = 0.0;
+    private volatile long pingWriteNs = 0L;
+    private volatile long lastPingQueuedNs = 0L;
+    private volatile boolean pingOutstanding = false;
+    private boolean statsRatePrimed = false;
+    private long statsPrevTickMs = 0L, statsPrevTotalBytes = 0L, statsPrevVideoBytes = 0L,
+            statsPrevAudioBytes = 0L, statsPrevFrames = 0L;
+    private final Object decodeStatLock = new Object();
+    private final HashMap<Long, Long> decodeEnqueuedAt = new HashMap<Long, Long>();
     private int lastRequestedOrientation = -1;
 
     private final LinkedBlockingQueue<byte[]> touchQueue = new LinkedBlockingQueue<byte[]>();
@@ -199,10 +242,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         applyImmersiveFullscreen();
-        // v0.4.3/v0.4.5：麦克风传音开关默认关闭，记住上次选择；开启后只受用户手动关闭。
+        // v0.4.3/v0.4.6：麦克风传音开关默认关闭，记住上次选择；开启后只受用户手动关闭。
         micEnabled = getSharedPreferences(UI_PREFS, MODE_PRIVATE).getBoolean("mic_on", false);
+        statsVisible = getSharedPreferences(UI_PREFS, MODE_PRIVATE).getBoolean("stats_on", false);
         buildUi();
         updateMicUi();
+        updateStatsButton();
         audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
         try { if (audioManager != null) lastLocalVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC); } catch (Throwable ignored) {}
         // 上次连过的 IP/端口直接回填，下次不用重新输入。
@@ -213,7 +258,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (lastIp.length() > 0) ipEdit.setText(lastIp);
         if (lastPort.length() > 0) portEdit.setText(lastPort);
         if (lastPairPort.length() > 0) pairPortEdit.setText(lastPairPort);
-        logEvent("简控 v0.4.5 启动：控制端 Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
+        logEvent("简控 v0.4.6 启动：控制端 Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
         File legacyPlainKey = new File(getFilesDir(), LEGACY_PLAIN_KEY_FILE);
         if (legacyPlainKey.exists() && legacyPlainKey.delete()) {
             logEvent("已清理旧版 5555 密钥文件（v2 起统一用标准 ADB 签名）");
@@ -314,7 +359,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         statusText = new TextView(this);
         statusText.setTextColor(Color.WHITE);
         statusText.setTextSize(13);
-        statusText.setText("简控 v0.4.5：连接 + 显示 + 触控 + 麦克风传声（不自动关闭） + 双向音量同步\n"
+        statusText.setText("简控 v0.4.6：连接 + 显示 + 触控 + 麦克风传声（不自动关闭） + 双向音量同步\n"
                 + "Android 11+ 无线调试：填配对端口+6位配对码点“配对”（只需一次）；连接端口会自动发现/回填，也可点“扫描 ADB 设备”\n"
                 + "长按此处看日志（约3秒）；传统 5555 首次勾选“一律允许/始终允许”并点“允许”后免重复授权");
         statusText.setLongClickable(true);
@@ -408,7 +453,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         scanRow.addView(scanStatus, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         panel.addView(scanRow);
 
-        // v0.4.3/v0.4.5：麦克风传音开关（默认关；开启后持续采集周围声音直到用户手动关闭，不做内容检测）。
+        // v0.4.3/v0.4.6：麦克风传音开关（默认关；开启后持续采集周围声音直到用户手动关闭，不做内容检测）。
         LinearLayout micRow = new LinearLayout(this);
         micRow.setOrientation(LinearLayout.HORIZONTAL);
         micRow.setPadding(0, dp(4), 0, 0);
@@ -436,59 +481,91 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         scanResults.setOrientation(LinearLayout.VERTICAL);
         panel.addView(scanResults);
 
-        // 三大金刚键：侧边竖排悬浮条，半透明、可拖动（拖顶部“拖动”手柄）；点“隐藏”后缩成可拖动的小“按键”标签。
+        // v0.4.6：侧边悬浮操控台。旧版 6 个 56dp 单列文字按钮又高又挤；改为圆角深色卡片 + 两列网格：
+        // 顶部窄条放拖动/隐藏，下面 返回|主页、多任务|传声、参数（整行），宽度固定 126dp，高度约 166dp。
         navBar = new LinearLayout(this);
         navBar.setOrientation(LinearLayout.VERTICAL);
-        navBar.setBackgroundColor(0x99000000);
-        navBar.setGravity(Gravity.CENTER);
-        navBar.setPadding(dp(3), dp(2), dp(3), dp(2));
+        navBar.setBackground(roundedBg(0xCC0B1220, 0x33FFFFFF, 16));
+        navBar.setPadding(dp(6), dp(5), dp(6), dp(6));
         navBar.setClickable(true);
+        navBar.setElevation(dp(4));
         navBar.setVisibility(View.GONE);
-        navLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP | Gravity.START);
+        navLp = new FrameLayout.LayoutParams(dp(126), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
         root.addView(navBar, navLp);
 
-        TextView dragHandle = makeNavButton("拖动");
-        dragHandle.setTextSize(12);
-        dragHandle.setPadding(0, dp(7), 0, dp(7));
+        LinearLayout deckHead = new LinearLayout(this);
+        deckHead.setOrientation(LinearLayout.HORIZONTAL);
+        deckHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView dragHandle = new TextView(this);
+        dragHandle.setText("拖动");
+        dragHandle.setTextColor(0xCCFFFFFF);
+        dragHandle.setTextSize(11);
+        dragHandle.setGravity(Gravity.CENTER);
+        dragHandle.setIncludeFontPadding(false);
+        dragHandle.setBackground(deckBg(0x1AFFFFFF, 0));
         bindDrag(dragHandle, navBar, navLp, null, "navx", "navy", new Runnable() {
             @Override public void run() { showLogPopup(); }
         });
-        navBar.addView(dragHandle, new LinearLayout.LayoutParams(dp(56), ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(0, dp(26), 1f);
+        dlp.setMargins(dp(2), 0, dp(2), 0);
+        deckHead.addView(dragHandle, dlp);
 
-        TextView backKey = makeNavButton("返回");
-        bindNavKey(backKey, KeyEvent.KEYCODE_BACK);
-        navBar.addView(backKey, new LinearLayout.LayoutParams(dp(56), ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        TextView homeKey = makeNavButton("主页");
-        bindNavKey(homeKey, KeyEvent.KEYCODE_HOME);
-        navBar.addView(homeKey, new LinearLayout.LayoutParams(dp(56), ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        TextView recentKey = makeNavButton("多任务");
-        bindNavKey(recentKey, KeyEvent.KEYCODE_APP_SWITCH);
-        navBar.addView(recentKey, new LinearLayout.LayoutParams(dp(56), ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        micNavBtn = makeNavButton("传声关");
-        micNavBtn.setTextSize(13);
-        micNavBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { setMicEnabled(!micEnabled, true); }
-        });
-        navBar.addView(micNavBtn, new LinearLayout.LayoutParams(dp(56), ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        TextView hideKey = makeNavButton("隐藏");
+        TextView hideKey = new TextView(this);
+        hideKey.setText("隐藏");
+        hideKey.setTextColor(0xCCFFFFFF);
+        hideKey.setTextSize(11);
+        hideKey.setGravity(Gravity.CENTER);
+        hideKey.setIncludeFontPadding(false);
+        hideKey.setClickable(true);
+        hideKey.setBackground(deckBg(0x1AFFFFFF, 0));
         hideKey.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showNavBarOnUi(false); }
         });
-        navBar.addView(hideKey, new LinearLayout.LayoutParams(dp(56), ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(42), dp(26));
+        hlp.setMargins(dp(2), 0, dp(2), 0);
+        deckHead.addView(hideKey, hlp);
+        navBar.addView(deckHead, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout keyRow1 = new LinearLayout(this);
+        keyRow1.setOrientation(LinearLayout.HORIZONTAL);
+        TextView backKey = makeDeckButton("返回");
+        bindNavKey(backKey, KeyEvent.KEYCODE_BACK);
+        keyRow1.addView(backKey, deckCellLp());
+        TextView homeKey = makeDeckButton("主页");
+        bindNavKey(homeKey, KeyEvent.KEYCODE_HOME);
+        keyRow1.addView(homeKey, deckCellLp());
+        navBar.addView(keyRow1, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout keyRow2 = new LinearLayout(this);
+        keyRow2.setOrientation(LinearLayout.HORIZONTAL);
+        TextView recentKey = makeDeckButton("多任务");
+        bindNavKey(recentKey, KeyEvent.KEYCODE_APP_SWITCH);
+        keyRow2.addView(recentKey, deckCellLp());
+        micNavBtn = makeDeckButton("传声关");
+        micNavBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setMicEnabled(!micEnabled, true); }
+        });
+        keyRow2.addView(micNavBtn, deckCellLp());
+        navBar.addView(keyRow2, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout keyRow3 = new LinearLayout(this);
+        keyRow3.setOrientation(LinearLayout.HORIZONTAL);
+        statsNavBtn = makeDeckButton("参数关");
+        statsNavBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setStatsVisible(!statsVisible); }
+        });
+        keyRow3.addView(statsNavBtn, deckCellLp());
+        navBar.addView(keyRow3, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         navShowBtn = new TextView(this);
         navShowBtn.setText("按键");
         navShowBtn.setTextColor(Color.WHITE);
         navShowBtn.setTextSize(13);
         navShowBtn.setGravity(Gravity.CENTER);
-        navShowBtn.setBackgroundColor(0x99000000);
-        navShowBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
+        navShowBtn.setIncludeFontPadding(false);
+        navShowBtn.setBackground(deckBg(0xCC0B1220, 0x55FFFFFF));
+        navShowBtn.setPadding(dp(13), dp(9), dp(13), dp(9));
+        navShowBtn.setElevation(dp(4));
         navShowBtn.setVisibility(View.GONE);
         navShowLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -499,6 +576,37 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }, "btnx", "btny", new Runnable() {
             @Override public void run() { showLogPopup(); }
         });
+
+        // v0.4.6：实时参数浮窗（默认关闭，由侧边操控台「参数」按钮开关；整张卡片可按住拖动并记住位置）。
+        statsPanel = new LinearLayout(this);
+        statsPanel.setOrientation(LinearLayout.VERTICAL);
+        statsPanel.setBackground(roundedBg(0xD90B1220, 0x5545C7EA, 14));
+        statsPanel.setPadding(dp(10), dp(8), dp(10), dp(9));
+        statsPanel.setElevation(dp(5));
+        statsPanel.setClickable(true);
+        statsPanel.setVisibility(View.GONE);
+        statsLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.START);
+        root.addView(statsPanel, statsLp);
+        TextView statsTitle = new TextView(this);
+        statsTitle.setText("实时参数 · 按住拖动");
+        statsTitle.setTextColor(0xFF7DD3FC);
+        statsTitle.setTextSize(11);
+        statsTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        statsTitle.setIncludeFontPadding(false);
+        statsPanel.addView(statsTitle);
+        statsBody = new TextView(this);
+        statsBody.setTextColor(0xFFE5EAF2);
+        statsBody.setTextSize(11);
+        statsBody.setTypeface(Typeface.MONOSPACE);
+        statsBody.setLineSpacing(dp(2), 1f);
+        statsBody.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sbLp.setMargins(0, dp(5), 0, 0);
+        statsPanel.addView(statsBody, sbLp);
+        bindDrag(statsPanel, statsPanel, statsLp, null, "statsx", "statsy", null);
 
         // 长按日志弹窗：顶部状态区/连接后的“按键”“拖动”处均可触发，显示约 3 秒自动消失。
         logPopup = new TextView(this);
@@ -516,16 +624,45 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         root.addView(logPopup, logLp);
     }
 
-    private TextView makeNavButton(String label) {
+    /** v0.4.6：圆角卡片背景（可带描边）与按压水波纹，替代旧版一块纯色矩形。 */
+    private GradientDrawable roundedBg(int fillColor, int strokeColor, int radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.RECTANGLE);
+        g.setColor(fillColor);
+        g.setCornerRadius(dp(radiusDp));
+        if (strokeColor != 0) g.setStroke(Math.max(1, dp(1)), strokeColor);
+        return g;
+    }
+
+    private RippleDrawable deckBg(int fillColor, int strokeColor) {
+        return new RippleDrawable(ColorStateList.valueOf(0x44FFFFFF),
+                roundedBg(fillColor, strokeColor, 11), null);
+    }
+
+    private void setDeckBtnColor(TextView v, int fillColor, int strokeColor) {
+        if (v == null) return;
+        v.setBackground(deckBg(fillColor, strokeColor));
+    }
+
+    private TextView makeDeckButton(String label) {
         TextView t = new TextView(this);
         t.setText(label);
         t.setTextColor(Color.WHITE);
-        t.setTextSize(15);
+        t.setTextSize(12);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
         t.setGravity(Gravity.CENTER);
-        t.setBackgroundColor(0x22000000);
-        t.setPadding(0, dp(11), 0, dp(11));
+        t.setIncludeFontPadding(false);
+        t.setMinWidth(0);
+        t.setMinHeight(0);
         t.setClickable(true);
+        setDeckBtnColor(t, 0x24FFFFFF, 0x20FFFFFF);
         return t;
+    }
+
+    private LinearLayout.LayoutParams deckCellLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+        lp.setMargins(dp(3), dp(3), dp(3), 0);
+        return lp;
     }
 
     private void bindNavKey(TextView v, final int keyCode) {
@@ -617,22 +754,30 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (!destroyed && root != null) root.requestLayout();
     }
 
-    /** 第一次显示时恢复上次拖动位置，没有记录就放在屏幕右侧居中（侧边更适配游戏）。 */
+    /** 第一次显示时恢复上次拖动位置：操控台/小标签默认在屏幕右侧居中，参数面板默认在左上角；均可拖动并记住位置。 */
     private void ensurePlaced(final View v, final FrameLayout.LayoutParams lp, final String kx, final String ky) {
         v.post(new Runnable() {
             @Override public void run() {
                 if (destroyed || v.getVisibility() != View.VISIBLE || v.getWidth() <= 0 || root.getWidth() <= 0) return;
-                boolean placed = (v == navBar) ? navPlaced : navShowPlaced;
+                boolean isStats = (v == statsPanel);
+                boolean placed = isStats ? statsPlaced : ((v == navBar) ? navPlaced : navShowPlaced);
                 if (!placed) {
                     SharedPreferences sp = getSharedPreferences(UI_PREFS, MODE_PRIVATE);
                     int sx = sp.getInt(kx, -1);
                     int sy = sp.getInt(ky, -1);
                     if (sx < 0 || sy < 0) {
-                        sx = root.getWidth() - v.getWidth() - dp(4);
-                        sy = (root.getHeight() - v.getHeight()) / 2;
+                        if (isStats) {
+                            sx = dp(8);
+                            sy = dp(64);
+                        } else {
+                            sx = root.getWidth() - v.getWidth() - dp(4);
+                            sy = (root.getHeight() - v.getHeight()) / 2;
+                        }
                     }
                     applyPos(v, lp, sx, sy);
-                    if (v == navBar) navPlaced = true; else navShowPlaced = true;
+                    if (isStats) statsPlaced = true;
+                    else if (v == navBar) navPlaced = true;
+                    else navShowPlaced = true;
                 } else {
                     applyPos(v, lp, lp.leftMargin, lp.topMargin);
                 }
@@ -640,13 +785,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         });
     }
 
-    /** 只在 UI 线程调用。show=true 显示侧边按键条；show=false 隐藏成可拖动小标签；未连接时两者都隐藏。 */
+    /** 只在 UI 线程调用。show=true 显示侧边操控台；show=false 隐藏成可拖动小标签；未连接时全部隐藏。参数面板由自己的开关独立控制。 */
     private void showNavBarOnUi(boolean show) {
         boolean on = connected && !destroyed;
         navBar.setVisibility(on && show ? View.VISIBLE : View.GONE);
         navShowBtn.setVisibility(on && !show ? View.VISIBLE : View.GONE);
         if (on && show) ensurePlaced(navBar, navLp, "navx", "navy");
         if (on && !show) ensurePlaced(navShowBtn, navShowLp, "btnx", "btny");
+        updateStatsPanelVisibility();
     }
 
     // ---------------- 局域网 ADB 扫描：同一 Wi-Fi 网段 5555 端口 ----------------
@@ -1247,6 +1393,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 int type = in.readUnsignedByte();
                 int len = in.readInt();
                 if (len < 0 || len > MAX_PACKET) throw new IOException("bad packet len " + len);
+                // v0.4.6 实时参数：只读累计字节数，不影响后续读取/解码。
+                statTotalBytes += 5L + len;
+                if (type == S_VIDEO) statVideoBytes += 5L + len;
+                else if (type == S_AUDIO) statAudioBytes += 5L + len;
                 if (type == S_CONFIG && (len == 16 || len == 24)) {
                     int magic = in.readInt();
                     int w = in.readInt();
@@ -1262,8 +1412,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     videoH = h;
                     touchW = tw;
                     touchH = th;
+                    videoRotation = rot;
                     csd = null;
                     pendingKeyFrame = null;
+                    synchronized (decodeStatLock) { decodeEnqueuedAt.clear(); }
                     boolean first = !connected;
                     String sizeText = w + "x" + h + ((tw != w || th != h) ? "（触控 " + tw + "x" + th + "）" : "");
                     Log.i(TAG, "config " + sizeText + " rot=" + rot + (first ? "" : " (rotation)"));
@@ -1273,6 +1425,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         @Override public void run() { scheduleSurfaceLayout(); }
                     });
                     if (first) {
+                        resetStatsForNewSession();
                         connected = true;
                         remoteVolInitialized = false;
                         remoteVolLevel = -1;
@@ -1306,11 +1459,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     configureRemoteAudio(amagic, arate, ach, abits);
                 } else if (type == S_AUDIO && len > 0) {
                     if (audioTrack == null || len > 65536) {
+                        statAudioDrops++;
                         skipFully(in, len);
                     } else {
                         byte[] chunk = new byte[len];
                         in.readFully(chunk);
-                        while (!audioPcmQueue.offer(chunk)) audioPcmQueue.poll();
+                        while (!audioPcmQueue.offer(chunk)) {
+                            audioPcmQueue.poll();
+                            statAudioDrops++;
+                        }
                     }
                 } else if (type == S_VIDEO && len >= 12) {
                     long ptsUs = in.readLong();
@@ -1344,6 +1501,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             return;
         }
         boolean key = (flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+        statVideoFrames++;
         MediaCodec d = decoder;
         if (d == null) {
             // 解码器还没建好：保留首个关键帧，等 startDecoderIfReady 后立刻喂入，避免开场黑屏等到 2 秒后的下一个 I 帧。
@@ -1354,6 +1512,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 pendingKeyPts = ptsUs;
                 pendingKeyFlags = flags;
             } else {
+                statVideoDrops++;
                 skipFully(in, dataLen);
             }
             return;
@@ -1362,16 +1521,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         try {
             idx = d.dequeueInputBuffer(key ? 50L * 1000L : 0L);
         } catch (Throwable t) {
+            statVideoDrops++;
             skipFully(in, dataLen);
             return;
         }
         if (idx < 0) {
+            statVideoDrops++;
             skipFully(in, dataLen);
             return;
         }
         ByteBuffer ib = null;
         try { ib = d.getInputBuffer(idx); } catch (Throwable ignored) {}
         if (ib == null || ib.capacity() < dataLen) {
+            statVideoDrops++;
             Log.w(TAG, "drop frame: input buffer " + (ib == null ? 0 : ib.capacity()) + " < " + dataLen);
             skipFully(in, dataLen);
             try { d.queueInputBuffer(idx, 0, 0, ptsUs, 0); } catch (Throwable ignored) {}
@@ -1387,7 +1549,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         try {
             d.queueInputBuffer(idx, 0, dataLen, ptsUs, flags);
+            synchronized (decodeStatLock) {
+                if (decodeEnqueuedAt.size() > 96) decodeEnqueuedAt.clear();
+                decodeEnqueuedAt.put(Long.valueOf(ptsUs), Long.valueOf(System.nanoTime()));
+            }
         } catch (Throwable t) {
+            statVideoDrops++;
             Log.w(TAG, "queue frame failed: " + t);
         }
     }
@@ -1413,6 +1580,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             ib.clear();
             ib.put(data);
             d.queueInputBuffer(idx, 0, data.length, ptsUs, flags);
+            synchronized (decodeStatLock) {
+                decodeEnqueuedAt.put(Long.valueOf(ptsUs), Long.valueOf(System.nanoTime()));
+            }
         } catch (Throwable t) {
             Log.w(TAG, "queue cached keyframe failed: " + t);
         }
@@ -1476,6 +1646,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             try {
                 int idx = d.dequeueOutputBuffer(info, 10000L);
                 if (idx >= 0) {
+                    Long enq = null;
+                    synchronized (decodeStatLock) {
+                        enq = decodeEnqueuedAt.remove(Long.valueOf(info.presentationTimeUs));
+                    }
+                    if (enq != null && info.size > 0) {
+                        double ms = (System.nanoTime() - enq.longValue()) / 1e6;
+                        double old = statDecodeMs;
+                        statDecodeMs = old < 0 ? ms : old * 0.85 + ms * 0.15;
+                    }
                     d.releaseOutputBuffer(idx, true);
                 } else if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     Log.i(TAG, "decoder output format " + d.getOutputFormat());
@@ -1490,6 +1669,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private synchronized void releaseDecoder() {
         MediaCodec d = decoder;
         decoder = null;
+        synchronized (decodeStatLock) { decodeEnqueuedAt.clear(); }
         if (d != null) {
             try { d.stop(); } catch (Throwable ignored) {}
             try { d.release(); } catch (Throwable ignored) {}
@@ -1615,7 +1795,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if (magic == AUDIO_MAGIC && rate <= 0 && !micEnabled) {
                 logEvent("麦克风传音开关：关（目标机未采集/未播放声音）");
             } else if (micEnabled) {
-                // v0.4.5：不做任何自动关闭/自动重连，开关保持用户设定的「开」；需要重试由用户手动关掉再开。
+                // v0.4.6：不做任何自动关闭/自动重连，开关保持用户设定的「开」；需要重试由用户手动关掉再开。
                 logEvent("目标机麦克风暂时没出声：开关仍保持开启（不自动关闭）；可手动关掉再开启重试");
             } else {
                 logEvent("目标机麦克风暂时没出声：若刚开启请等助手连接；否则检查 RECORD_AUDIO 权限或目标机麦克风");
@@ -1757,11 +1937,161 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 if (micSwitch != null && micSwitch.isChecked() != on) micSwitch.setChecked(on);
                 if (micNavBtn != null) {
                     micNavBtn.setText(on ? "传声开" : "传声关");
-                    micNavBtn.setBackgroundColor(on ? 0x55338844 : 0x22000000);
+                    setDeckBtnColor(micNavBtn, on ? 0xFF1B7F4D : 0x24FFFFFF, on ? 0xAA7CFFB2 : 0x20FFFFFF);
                 }
             }
         };
         if (Looper.myLooper() == Looper.getMainLooper()) r.run(); else ui.post(r);
+    }
+
+    // ---------------- v0.4.6 实时参数面板（默认关闭） ----------------
+
+    /** 参数面板开关按钮状态。只改界面/偏好，不影响音视频传输。 */
+    private void updateStatsButton() {
+        Runnable r = new Runnable() {
+            @Override public void run() {
+                if (statsNavBtn == null) return;
+                boolean on = statsVisible;
+                statsNavBtn.setText(on ? "参数开" : "参数关");
+                setDeckBtnColor(statsNavBtn, on ? 0xFF1E5F8A : 0x24FFFFFF, on ? 0xAA7DD3FC : 0x20FFFFFF);
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) r.run(); else ui.post(r);
+    }
+
+    /** 侧边「参数」按钮：默认关闭，点一下开启实时参数浮窗，再点关闭；状态记住。 */
+    private void setStatsVisible(final boolean on) {
+        if (statsVisible == on) { updateStatsButton(); return; }
+        statsVisible = on;
+        try {
+            getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit().putBoolean("stats_on", on).apply();
+        } catch (Throwable ignored) {}
+        updateStatsButton();
+        logEvent(on ? "实时参数面板：开（每 0.5 秒刷新）" : "实时参数面板：关");
+        updateStatsPanelVisibility();
+    }
+
+    /** 只在 UI 线程调用；连接中且开关为开时显示浮窗并启动 0.5 秒刷新，否则隐藏并停止刷新。 */
+    private void updateStatsPanelVisibility() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            ui.post(new Runnable() {
+                @Override public void run() { updateStatsPanelVisibility(); }
+            });
+            return;
+        }
+        if (statsPanel == null) return;
+        boolean show = connected && !destroyed && statsVisible;
+        statsPanel.setVisibility(show ? View.VISIBLE : View.GONE);
+        ui.removeCallbacks(statsTickRunnable);
+        if (show) {
+            ensurePlaced(statsPanel, statsLp, "statsx", "statsy");
+            statsRatePrimed = false;
+            ui.post(statsTickRunnable);
+        } else {
+            pingOutstanding = false;
+            pingWriteNs = 0L;
+        }
+    }
+
+    private void resetStatsForNewSession() {
+        statTotalBytes = 0L;
+        statVideoBytes = 0L;
+        statAudioBytes = 0L;
+        statVideoFrames = 0L;
+        statVideoDrops = 0L;
+        statAudioDrops = 0L;
+        statPingSeq = 0L;
+        statPingsLost = 0L;
+        statRttMs = -1.0;
+        statDecodeMs = -1.0;
+        statPeakMbps = 0.0;
+        pingWriteNs = 0L;
+        lastPingQueuedNs = 0L;
+        pingOutstanding = false;
+        statsRatePrimed = false;
+        statsPrevTickMs = 0L;
+        statsPrevTotalBytes = 0L;
+        statsPrevVideoBytes = 0L;
+        statsPrevAudioBytes = 0L;
+        statsPrevFrames = 0L;
+        statSessionStartMs = SystemClock.elapsedRealtime();
+        synchronized (decodeStatLock) { decodeEnqueuedAt.clear(); }
+    }
+
+    private byte[] buildPingPacket(long seq) {
+        byte[] pkt = new byte[13];
+        pkt[0] = C_PING;
+        putIntBE(pkt, 1, 8);
+        putIntBE(pkt, 5, (int) (seq >>> 32));
+        putIntBE(pkt, 9, (int) seq);
+        return pkt;
+    }
+
+    private static String fmtDuration(long ms) {
+        long sec = Math.max(0L, ms / 1000L);
+        return String.format(Locale.US, "%02d:%02d:%02d", sec / 3600L, (sec / 60L) % 60L, sec % 60L);
+    }
+
+    /** 每 0.5 秒刷新一次；延迟 = RTT/2 + 客户端解码耗时（估算，不含屏幕扫描/显示合成）。 */
+    private void tickStats() {
+        if (statsPanel == null || statsBody == null || !statsVisible) return;
+        long nowMs = SystemClock.elapsedRealtime();
+        long nowNs = System.nanoTime();
+        // 触摸通道每 1 秒发一次 PING，服务端原样回显；同一时间只允许一个未完成 PING。
+        if (pingOutstanding && pingWriteNs > 0 && nowNs - pingWriteNs > 2_500_000_000L) {
+            pingOutstanding = false;
+            pingWriteNs = 0L;
+            statPingsLost++;
+        }
+        if (touchSocket != null && !pingOutstanding && nowNs - lastPingQueuedNs >= 1_000_000_000L) {
+            lastPingQueuedNs = nowNs;
+            pingOutstanding = true;
+            pingWriteNs = 0L;
+            statPingSeq++;
+            enqueueTouch(buildPingPacket(statPingSeq));
+        }
+        long total = statTotalBytes, vb = statVideoBytes, ab = statAudioBytes, frames = statVideoFrames;
+        double fps = 0.0, mbps = 0.0, vmbps = 0.0, ambps = 0.0;
+        if (statsRatePrimed && nowMs > statsPrevTickMs) {
+            double dt = (nowMs - statsPrevTickMs) / 1000.0;
+            fps = (frames - statsPrevFrames) / dt;
+            mbps = ((total - statsPrevTotalBytes) * 8.0 / 1e6) / dt;
+            vmbps = ((vb - statsPrevVideoBytes) * 8.0 / 1e6) / dt;
+            ambps = ((ab - statsPrevAudioBytes) * 8.0 / 1e6) / dt;
+            if (mbps > statPeakMbps) statPeakMbps = mbps;
+        }
+        statsRatePrimed = true;
+        statsPrevTickMs = nowMs;
+        statsPrevTotalBytes = total;
+        statsPrevVideoBytes = vb;
+        statsPrevAudioBytes = ab;
+        statsPrevFrames = frames;
+        long elapsedMs = statSessionStartMs > 0 ? Math.max(1000L, nowMs - statSessionStartMs) : 1000L;
+        double avgMbps = total * 8.0 / 1e6 / (elapsedMs / 1000.0);
+        double rtt = statRttMs, dec = statDecodeMs;
+        String latStr;
+        if (rtt < 0 && dec < 0) latStr = "测量中…";
+        else latStr = String.format(Locale.US, "%.0f ms (估)", (rtt >= 0 ? rtt / 2.0 : 0.0) + (dec >= 0 ? dec : 0.0));
+        String rttStr = rtt < 0 ? "…" : String.format(Locale.US, "%.0f", rtt);
+        String decStr = dec < 0 ? "…" : String.format(Locale.US, "%.0f", dec);
+        StringBuilder sb = new StringBuilder(420);
+        sb.append("延迟   ").append(latStr).append('\n');
+        sb.append("  RTT ").append(rttStr).append("ms ÷2 + 解码 ").append(decStr).append("ms\n");
+        sb.append(String.format(Locale.US, "码率   %.2f Mbps\n", mbps));
+        sb.append(String.format(Locale.US, "  视频 %.2f · 音频 %.2f Mbps\n", vmbps, ambps));
+        sb.append(String.format(Locale.US, "峰值   %.2f Mbps\n", statPeakMbps));
+        sb.append(String.format(Locale.US, "平均   %.2f Mbps\n", avgMbps));
+        sb.append(String.format(Locale.US, "数据   %.2f MB\n", total / 1048576.0));
+        sb.append(String.format(Locale.US, "  视频 %.2f · 音频 %.2f MB\n", vb / 1048576.0, ab / 1048576.0));
+        sb.append(String.format(Locale.US, "帧率   %.1f fps · 丢帧 %d\n", fps, statVideoDrops));
+        sb.append("画面   ").append(videoW).append('x').append(videoH)
+                .append(videoW > videoH ? " 横屏" : " 竖屏").append(" · 旋转 ").append(videoRotation * 90).append("°\n");
+        sb.append("触控   ").append(touchW > 0 ? touchW : videoW).append('x').append(touchH > 0 ? touchH : videoH).append('\n');
+        sb.append("音频   ").append(audioRate > 0 ? audioRate : 0).append("Hz ")
+                .append(audioChannels > 0 ? audioChannels : 0).append("ch · 丢块 ").append(statAudioDrops).append('\n');
+        sb.append("丢包   0 (TCP) · PING丢 ").append(statPingsLost).append('\n');
+        sb.append("连接   ").append(fmtDuration(elapsedMs)).append(" · 音队列 ").append(audioPcmQueue.size());
+        statsBody.setText(sb.toString());
     }
 
     private byte[] buildMicSwitchPacket(boolean on) {
@@ -1814,6 +2144,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 o = ts.getOutputStream();
                 touchSocket = ts;
                 Log.i(TAG, "touch socket connected " + host + ":" + TOUCH_PORT);
+                // v0.4.6：触控通道改为双向：后台读服务端回显的 PONG（只用于参数面板测 RTT），不影响触控写入。
+                try {
+                    final DataInputStream tin = new DataInputStream(new BufferedInputStream(ts.getInputStream(), 128));
+                    Thread pongThread = new Thread(new Runnable() {
+                        @Override public void run() { readPongLoop(tin); }
+                    }, "jkc-simple-pong");
+                    pongThread.setDaemon(true);
+                    pongThread.start();
+                } catch (Throwable ignored) {}
                 // v0.4.3：触控通道连上后立即把当前「麦克风传音」开关状态同步给服务端（服务端默认关）。
                 try { o.write(buildMicSwitchPacket(micEnabled)); } catch (Throwable ignored) {}
                 while (connected && !destroyed) {
@@ -1824,6 +2163,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         break;
                     }
                     if (pkt == null) continue;
+                    if (pkt.length > 0 && pkt[0] == C_PING) pingWriteNs = System.nanoTime();
                     o.write(pkt);
                 }
             } catch (Throwable t) {
@@ -1837,6 +2177,38 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 try { Thread.sleep(250L); } catch (InterruptedException ie) { break; }
             }
         }
+    }
+
+    /** 读触控通道上的 PONG：用「实际写出 PING 的时刻 → 收到回显」计算 RTT，再按 0.35 权重平滑。 */
+    private void readPongLoop(DataInputStream in) {
+        try {
+            while (connected && !destroyed) {
+                int type = in.readUnsignedByte();
+                int len = in.readInt();
+                if (len < 0 || len > 1024) return;
+                if (type == S_PONG && len == 8) {
+                    in.readLong();
+                    if (pingOutstanding) {
+                        long sent = pingWriteNs;
+                        if (sent > 0) {
+                            double rtt = (System.nanoTime() - sent) / 1e6;
+                            double old = statRttMs;
+                            statRttMs = old < 0 ? rtt : old * 0.65 + rtt * 0.35;
+                        }
+                        pingOutstanding = false;
+                        pingWriteNs = 0L;
+                    }
+                } else {
+                    byte[] tmp = new byte[Math.min(len, 512)];
+                    int left = len;
+                    while (left > 0) {
+                        int n = in.read(tmp, 0, Math.min(left, tmp.length));
+                        if (n < 0) return;
+                        left -= n;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     private void enqueueTouch(byte[] pkt) {
