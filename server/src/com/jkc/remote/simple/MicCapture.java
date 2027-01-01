@@ -117,8 +117,25 @@ final class MicCapture implements Runnable {
             log("mic helper stream started " + rate + "Hz " + channels + "ch source=MIC");
             sink.onMicReady(rate, channels);
             byte[] buf = new byte[Math.max(1024, (rate / 50) * channels * 2)];
+            boolean sawSignal = false;
+            long zeroSinceNs = 0L;
             int n;
             while (running && (n = in.read(buf)) > 0) {
+                // v0.4.4：有信号后突然变成全零（例如系统语音助手/语音检测抢占麦克风、隐私静音），
+                // 视为采集中断，交给上层自动重启；不改变用户开关状态。
+                if (hasNonZeroPcm(buf, n)) {
+                    sawSignal = true;
+                    zeroSinceNs = 0L;
+                } else if (sawSignal) {
+                    long nowNs = System.nanoTime();
+                    if (zeroSinceNs == 0L) {
+                        zeroSinceNs = nowNs;
+                    } else if (nowNs - zeroSinceNs > 2_500_000_000L) {
+                        log("mic helper stream became digital silence for 2.5s (system muted/took over mic), restart capture");
+                        if (running) sink.onMicFailed("digital silence");
+                        return;
+                    }
+                }
                 sink.offerAudio(buf, n);
             }
             if (running) {
@@ -191,6 +208,9 @@ final class MicCapture implements Runnable {
                 + (source == SRC_MIC ? "MIC" : "DEFAULT"));
         sink.onMicReady(rate, channels);
         byte[] buf = new byte[Math.max(1024, (rate / 50) * channels * 2)];
+        boolean sawSignal = false;
+        long zeroSinceNs = 0L;
+        boolean failureReported = false;
         try {
             while (running) {
                 int n;
@@ -201,6 +221,21 @@ final class MicCapture implements Runnable {
                     break;
                 }
                 if (n > 0) {
+                    // v0.4.4：有信号后突然全零超过 2.5 秒，视为被系统静音/语音助手抢占，自动重启采集。
+                    if (hasNonZeroPcm(buf, n)) {
+                        sawSignal = true;
+                        zeroSinceNs = 0L;
+                    } else if (sawSignal) {
+                        long nowNs = System.nanoTime();
+                        if (zeroSinceNs == 0L) {
+                            zeroSinceNs = nowNs;
+                        } else if (nowNs - zeroSinceNs > 2_500_000_000L) {
+                            log("mic capture became digital silence for 2.5s (system muted/took over mic), restart capture");
+                            failureReported = true;
+                            sink.onMicFailed("digital silence");
+                            break;
+                        }
+                    }
                     sink.offerAudio(buf, n);
                 } else if (n < 0) {
                     log("mic read error " + n);
@@ -213,11 +248,19 @@ final class MicCapture implements Runnable {
             record = null;
             try { rec.stop(); } catch (Throwable ignored) {}
             try { rec.release(); } catch (Throwable ignored) {}
-            if (running) {
+            if (running && !failureReported) {
                 log("mic capture stopped unexpectedly");
                 sink.onMicFailed("capture stopped");
             }
         }
+    }
+
+    private static boolean hasNonZeroPcm(byte[] buf, int len) {
+        int n = Math.min(len, buf == null ? 0 : buf.length);
+        for (int i = 0; i < n; i++) {
+            if (buf[i] != 0) return true;
+        }
+        return false;
     }
 
     private static String describe(Throwable t) {

@@ -381,6 +381,7 @@ public final class Server {
         final ArrayBlockingQueue<byte[]> audioQueue = new ArrayBlockingQueue<>(16);
         final Object micLock = new Object();
         MicCapture micCapture;
+        boolean micRestartScheduled = false; // 仅 micLock 内访问；采集失败时自动重试用，不关闭开关
         volatile boolean micEnabled = false; // 开关默认关闭，由客户端 C_AUDIO_MIC 命令开启
         volatile int micGeneration = 0;
         volatile int micState = -2; // 0=starting, 1=ready, -1=failed, -2=disabled
@@ -617,15 +618,33 @@ public final class Server {
             }
         }
 
-        /** v0.4.3：客户端麦克风传音开关。enabled=false 时立即停止采集/回环连接并清空音频队列。 */
+        /**
+         * v0.4.3：客户端麦克风传音开关。
+         * v0.4.4：只有客户端明确发来关闭命令才关闭；采集失败/被系统或人声环境导致的音频焦点抢占时
+         * 保持开关开启并自动重启 MicCapture，绝不自动关闭传音。
+         */
         void setMicEnabled(boolean enabled) {
             synchronized (micLock) {
                 if (!alive) return;
-                if (micEnabled == enabled && (enabled ? micCapture != null : micCapture == null)) {
+                if (!enabled) {
+                    if (!micEnabled && micCapture == null && !micRestartScheduled) return;
+                    micEnabled = false;
+                    micGeneration++;
+                    micRestartScheduled = false;
+                    micConfigDirty = true;
+                    MicCapture old = micCapture;
+                    micCapture = null;
+                    if (old != null) old.stop();
+                    audioQueue.clear();
+                    micError = "";
+                    micRate = 0;
+                    micCh = 0;
+                    micState = -2;
+                    log("mic switch: OFF (user disabled, capture stopped)");
                     return;
                 }
-                micEnabled = enabled;
-                final int gen = ++micGeneration;
+                if (micEnabled && (micCapture != null || micRestartScheduled)) return;
+                micEnabled = true;
                 micConfigDirty = true;
                 MicCapture old = micCapture;
                 micCapture = null;
@@ -634,30 +653,67 @@ public final class Server {
                 micError = "";
                 micRate = 0;
                 micCh = 0;
-                if (!enabled) {
-                    micState = -2;
-                    log("mic switch: OFF (capture stopped)");
-                    return;
-                }
-                micState = 0;
-                MicCapture.Sink sink = new MicCapture.Sink() {
-                    @Override public void onMicReady(int rate, int channels) {
-                        if (!alive || gen != micGeneration || !micEnabled) return;
-                        Session.this.onMicReady(rate, channels);
-                    }
-                    @Override public void onMicFailed(String error) {
-                        if (!alive || gen != micGeneration || !micEnabled) return;
-                        Session.this.onMicFailed(error);
-                    }
-                    @Override public void offerAudio(byte[] data, int len) {
-                        if (!alive || gen != micGeneration || !micEnabled) return;
-                        Session.this.offerAudio(data, len);
-                    }
-                };
-                micCapture = new MicCapture(sink);
-                micCapture.start();
-                log("mic switch: ON (capturing microphone)");
+                startMicLocked();
             }
+        }
+
+        /** 必须在 synchronized(micLock) 内调用；启动/重启采集，micEnabled 始终为 true。 */
+        private void startMicLocked() {
+            final int gen = ++micGeneration;
+            micRestartScheduled = false;
+            micState = 0;
+            micConfigDirty = true;
+            MicCapture.Sink sink = new MicCapture.Sink() {
+                @Override public void onMicReady(int rate, int channels) {
+                    if (!alive || gen != micGeneration || !micEnabled) return;
+                    Session.this.onMicReady(rate, channels);
+                }
+                @Override public void onMicFailed(String error) {
+                    if (!alive || gen != micGeneration || !micEnabled) return;
+                    log("mic capture interrupted: " + (error == null ? "" : error)
+                            + " (switch stays ON, auto-retry)");
+                    Session.this.onMicFailed(error);
+                    MicCapture cur = micCapture;
+                    micCapture = null;
+                    if (cur != null) cur.stop();
+                    scheduleMicRestartLocked(gen);
+                }
+                @Override public void offerAudio(byte[] data, int len) {
+                    if (!alive || gen != micGeneration || !micEnabled) return;
+                    Session.this.offerAudio(data, len);
+                }
+            };
+            micCapture = new MicCapture(sink);
+            micCapture.start();
+            log("mic switch: ON (capturing microphone)");
+        }
+
+        /** 采集中断后延迟自动重建；期间开关状态保持开启，不触发 C_AUDIO_MIC=0/不关闭播放。 */
+        private void scheduleMicRestartLocked(final int failedGen) {
+            if (!alive || !micEnabled || failedGen != micGeneration || micRestartScheduled) return;
+            micRestartScheduled = true;
+            Thread t = new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        Thread.sleep(1200L);
+                    } catch (InterruptedException ie) {
+                        synchronized (micLock) {
+                            if (failedGen == micGeneration) micRestartScheduled = false;
+                        }
+                        return;
+                    }
+                    synchronized (micLock) {
+                        if (!alive || !micEnabled || failedGen != micGeneration) {
+                            if (failedGen == micGeneration) micRestartScheduled = false;
+                            return;
+                        }
+                        log("mic capture auto-restart (switch stays ON)");
+                        startMicLocked();
+                    }
+                }
+            }, "jkc-mic-auto-retry");
+            t.setDaemon(true);
+            t.start();
         }
 
         @Override public void onMicReady(int rate, int channels) {
@@ -842,6 +898,7 @@ public final class Server {
             alive = false;
             synchronized (micLock) {
                 micGeneration++;
+                micRestartScheduled = false;
                 micEnabled = false;
                 micState = -2;
                 if (micCapture != null) {

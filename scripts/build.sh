@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 简控 v0.4.3 一键构建脚本
+# 简控 v0.4.4 一键构建脚本
 # 依赖：JDK 17、Android SDK（android.jar + build-tools，含 aapt / apksigner / zipalign / lib/d8.jar）
 # 用法示例：
 #   JAVA_HOME=/path/to/jdk17 \
@@ -7,7 +7,7 @@
 #   BUILD_TOOLS=/path/to/build-tools/36.0.0 \
 #   KS=/path/to/your.keystore KS_PASS=xxx KEY_ALIAS=xxx KEY_PASS=xxx \
 #   ./scripts/build.sh
-# 不提供 KS 时构建未签名 APK（简控-v0.4.3-unsigned.apk，位于项目根目录）。
+# 不提供 KS 时构建未签名 APK（简控-v0.4.4-unsigned.apk，位于项目根目录）。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -79,10 +79,10 @@ if [[ -n "${KS:-}" ]]; then
   "$APKSIGNER" sign --ks "$KS" --ks-pass "pass:${KS_PASS:?需要 KS_PASS}" \
     --key-pass "pass:${KEY_PASS:-$KS_PASS}" --ks-key-alias "${KEY_ALIAS:?需要 KEY_ALIAS}" \
     --min-sdk-version 24 --v1-signing-enabled false --v2-signing-enabled true \
-    --v3-signing-enabled true --out "$ROOT/简控-v0.4.3.apk" "$OUT/aligned.apk"
-  "$APKSIGNER" verify --verbose "$ROOT/简控-v0.4.3.apk"
-  echo "完成：$ROOT/简控-v0.4.3.apk"
+    --v3-signing-enabled true --out "$ROOT/简控-v0.4.4.apk" "$OUT/aligned.apk"
+  "$APKSIGNER" verify --verbose "$ROOT/简控-v0.4.4.apk"
+  echo "完成：$ROOT/简控-v0.4.4.apk"
 else
-  cp "$OUT/aligned.apk" "$ROOT/简控-v0.4.3-unsigned.apk"
-  echo "完成（未签名）：$ROOT/简控-v0.4.3-unsigned.apk"
+  cp "$OUT/aligned.apk" "$ROOT/简控-v0.4.4-unsigned.apk"
+  echo "完成（未签名）：$ROOT/简控-v0.4.4-unsigned.apk"
 fi

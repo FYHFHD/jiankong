@@ -1,0 +1,33 @@
+简控 v0.4.4 静态核对报告
+
+一、版本与产物
+- 客户端 AndroidManifest.xml：versionCode=25 / versionName=0.4.4；package com.jkc.remote.simple；minSdk 24 / targetSdk 28；权限 INTERNET + RECORD_AUDIO。
+- aapt dump badging：package name='com.jkc.remote.simple' versionCode='25' versionName='0.4.4'，sdkVersion 24，targetSdkVersion 28，application-label '简控'。
+- 客户端 APK：简控-v0.4.4.apk，169,282 字节，SHA-256 7a3c5530f238408b4c1f9637c8a103b827b22229e508f822b529db72bd97b51c。
+- APK 签名：v2=true / v3=true；证书 SHA-256 6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9（与 v0.2.0–v0.4.3 一致，可直接覆盖安装）。
+- APK 内含 17 个文件，含 build/classes.dex（110,016 字节，SHA-256 0e9ff9a92f0c79b645406d3d4b1cded96669af8c2f84a54cbd224a03743c0d68）、assets/jkc_simple_server.dex（32,028 字节，SHA-256 7971c631e13dbce657602d154a4818b03faebfe7142b52e9dddb75f5d3d75566）、assets/jkc_mic_helper.apk（12,432 字节，SHA-256 03027a52087dc026c0012ceab8702438cc603a807336b6237367e66f8efb62be）。
+
+二、麦克风不再自动关闭的代码审计
+- 控制端 setMicEnabled 调用点仅 2 处：连接面板 Switch 的 OnCheckedChangeListener（line 432）和侧边「传声开/关」按钮 onClick（line 479），均传 userAction=true；不存在后台/回调自动调用 setMicEnabled(false)。
+- setMicEnabled 入口新增硬约束：if (!on && !userAction) { Log.w(...); return; } —— 任何非用户关闭请求直接忽略。
+- 服务端 Session.setMicEnabled(false) 仅在收到触控通道 C_AUDIO_MIC=0（TouchServer line 180 -> Server.setMicEnabledFromClient -> Session.setMicEnabled）时执行；MicCapture 的 onMicFailed 只把 micState 置 -1 并安排 1.2 秒后自动 startMicLocked()，不会把 micEnabled 置 false，也不会让控制端关开关。
+- MicCapture 失败/中断自动重试：Session.micRestartScheduled + jkc-mic-auto-retry 线程；重试前检查 alive && micEnabled && failedGen == micGeneration，用户手动关闭后 generation 失效，不会误重启。
+- 数字静音检测：MicCapture 在曾经收到非零 PCM 后，连续 2.5 秒全零（系统语音检测/语音助手抢占麦克风/隐私静音的典型表现）视为中断，回调 onMicFailed("digital silence") 并自动重启；不涉及任何语音/人声识别，不修改开关状态。
+- 控制端 S_AUDIO_CONFIG(rate<=0) 分支：当 micEnabled=true 时不关闭开关，日志「目标机麦克风采集中断：开关保持开启，不自动关闭，正在自动重连恢复…」，调用 scheduleMicRecover()（重启 Android 9/10 助手 + 重发 C_AUDIO_MIC=1）。
+- 控制端新增 jkc-mic-watchdog：连接后每 1.5 秒检查，12 秒未收到 S_AUDIO 音频包且超过 12 秒未恢复过，则只触发自动重连，不修改 micEnabled/开关；结束时仅随 connected=false 退出。
+- 助手 MicService 返回 START_STICKY，被系统回收后自动重建。
+- 源码全局检索 SpeechRecognizer / VOICE_RECOGNITION / VAD / detectVoice / 人声检测：0 处；不存在基于人声/噪音自动关闭的代码路径。
+
+三、构建与测试
+- [PASS] 服务端/客户端/助手 android-36 SDK 编译通过（javac -source 8 -target 8）。
+- [PASS] R8 压缩服务端/客户端通过，生成 build/classes.dex 与 client/assets/jkc_simple_server.dex。
+- [PASS] 麦克风助手 APK 构建、对齐、v2/v3 签名通过并打入客户端 assets。
+- [PASS] 客户端 APK zipalign + apksigner v2/v3 验签通过。
+- [PASS] JVM 端到端自检 50/50 通过（tests/jvm/run.sh）。
+- [PASS] SPAKE2 BoringSSL oracle 向量 512/512 通过。
+- 说明：JVM 自检不含 MainActivity / Server / MicCapture 等 Android 类；当前环境无 Android 真机/电视/模拟器，未做真机测试。
+
+四、未真机验证 / 风险
+- 开启传音后若系统语音助手/语音检测抢走麦克风，v0.4.4 会保持开关开启并自动重连，但若系统始终占用麦克风，可能仍听不到声音；需要用户确认自己设备上「不会自动关闭」的体验。
+- 传音仍会采集目标机环境的说话声/噪音，这是免 root 麦克风方案本身特性；不想传人声只能手动关闭。
+- 使用本项目带来的任何风险由使用者自行承担。
