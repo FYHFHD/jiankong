@@ -1,0 +1,26 @@
+简控 v0.4.5 静态核对报告
+
+一、版本与产物
+- 客户端 AndroidManifest.xml：versionCode=26 / versionName=0.4.5；package com.jkc.remote.simple；minSdk 24 / targetSdk 28；权限 INTERNET + RECORD_AUDIO。
+- aapt dump badging：package name='com.jkc.remote.simple' versionCode='26' versionName='0.4.5'，sdkVersion 24，targetSdkVersion 28。
+- 客户端 APK：简控-v0.4.5.apk，165,186 字节，SHA-256 0a1b3ff8a1e53757ed61a168b879be92689d44488e76c3900dd5147538a73ade。
+- APK 签名：v2=true / v3=true；证书 SHA-256 6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9（与 v0.2.0–v0.4.4 一致，可直接覆盖安装）。
+- 构建产物：build/classes.dex（108,612 字节，SHA-256 816db5946c7c880746f813ce734263dc170eccdf644b59dfd5d9b80f9597295b）；client/assets/jkc_simple_server.dex（30,468 字节，SHA-256 da4a0a4c02af1658e9ef465a3c645ca1911a7a65fa928dd3c59f3dc755d0a0bd）；build/jkc_mic_helper.apk（12,432 字节，SHA-256 8e62e816dac102ce54cd82d1ab3ea489475d6a9211e9ae66385ef58430ca7fdc）。
+
+二、底层自动检测/自动关闭清理审计
+- MicCapture.java：hasNonZeroPcm / sawSignal / zeroSinceNs / failureReported / digital silence 全部为 0 处；runDirect 与 runHelperBridge 读取到 PCM 即 offerAudio，无任何内容判断。
+- Server.java：micRestartScheduled / startMicLocked / scheduleMicRestartLocked / jkc-mic-auto-retry 全部为 0 处；Session.setMicEnabled(true) 直接启动一次 MicCapture，setMicEnabled(false) 仅由 C_AUDIO_MIC=0 触发；采集失败仅置 micState=-1 并清空 micCapture，不自动关闭也不自动重启。
+- MainActivity.java：micRecoverScheduled / lastMicRecoverAt / lastAudioRxAt / startMicWatchdog / scheduleMicRecover / jkc-mic-watchdog 全部为 0 处；setMicEnabled 仅 2 个调用点（连接面板 Switch、侧边传声按钮），均传 userAction=true；非用户关闭请求直接 return 忽略。
+- TouchServer.java：C_AUDIO_MIC 仍是服务端唯一开关入口。
+- MicService.java：onStartCommand 返回 START_NOT_STICKY。
+- 源码全局检索 SpeechRecognizer / VOICE_RECOGNITION / VAD / detectVoice / 人声检测 / 数字静音：0 处有效代码。
+- 构建产物字符串核对：server dex 无 digital silence / auto-retry / auto-restart / hasNonZero；client dex 无 watchdog / scheduleMicRecover / 正在自动重连恢复。
+
+三、构建与测试
+- [PASS] 服务端/客户端/助手 android-36 SDK 编译通过（javac -source 8 -target 8）。
+- [PASS] R8 压缩服务端/客户端通过，生成 build/classes.dex 与 client/assets/jkc_simple_server.dex。
+- [PASS] 麦克风助手 APK 构建、对齐、v2/v3 签名通过并打入客户端 assets。
+- [PASS] 客户端 APK zipalign + apksigner v2/v3 验签通过。
+- [PASS] JVM 自检 50/50。
+- [PASS] SPAKE2 BoringSSL oracle 512/512。
+- [INFO] 未真机实测：当前环境无 Android 真机/电视/模拟器；手机与电视上的实际传音连续性需用户真机验证。

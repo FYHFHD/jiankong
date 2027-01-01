@@ -16,7 +16,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 
 /**
- * 简控麦克风助手（v0.4.2；v0.4.4 改为 START_STICKY 自动重建）：
+ * 简控麦克风助手（v0.4.2）：
  * 由控制端通过 ADB 自动安装并 pm install -g 授权 RECORD_AUDIO，再由 am start-foreground-service 启动。
  * 只做一件事：用系统原生 AudioRecord(MIC) 采集声音，通过 127.0.0.1:5560 回环流式交给目标机上的简控服务端，
  * 服务端再复用现有视频 TCP 连接发给控制端（不新增局域网端口）。
@@ -69,7 +69,7 @@ public class MicService extends Service {
         }, "jkc-mic-helper");
         worker = t;
         t.start();
-        return START_STICKY; // v0.4.4：被系统回收时自动重建，不因中途停止而永久断音
+        return START_NOT_STICKY; // v0.4.5：只受用户开关控制，不做自动重启
     }
 
     private void stopWorker() {

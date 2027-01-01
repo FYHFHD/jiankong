@@ -73,11 +73,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 简控客户端 v0.4.4：连接 + 显示 + 触控 + 麦克风传声（开启后不自动关闭）+ 双向音量同步 + 侧边可拖动三大金刚键 + 跟随目标横竖屏 + 局域网 ADB 扫描
+ * 简控客户端 v0.4.5：连接 + 显示 + 触控 + 麦克风传声（开启后不自动关闭）+ 双向音量同步 + 侧边可拖动三大金刚键 + 跟随目标横竖屏 + 局域网 ADB 扫描
  * + Android 11+ 无线调试随机端口配对（TLS/SPAKE2）+ 智能全屏等比适配（不拉伸）+ 长按日志弹窗（约 3 秒）。
  *
  * 传统 5555：使用 App 私有目录持久化的 ADB 密钥 jkc_adb_key_v2.bin（标准 user@host 注释 + 手工 PKCS#1 SHA1 签名），
@@ -130,9 +129,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private Switch micSwitch;
     private TextView micNavBtn;
     private volatile boolean micEnabled = false;
-    private final AtomicBoolean micRecoverScheduled = new AtomicBoolean(false);
-    private volatile long lastMicRecoverAt = 0L;
-    private volatile long lastAudioRxAt = 0L;
     private volatile int activeTargetSdk = -1;
     private TextView statusText;
     private TextView logPopup;
@@ -203,7 +199,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         applyImmersiveFullscreen();
-        // v0.4.3：麦克风传音开关默认关闭（避免把目标机周围的人声传过来），记住上次选择。
+        // v0.4.3/v0.4.5：麦克风传音开关默认关闭，记住上次选择；开启后只受用户手动关闭。
         micEnabled = getSharedPreferences(UI_PREFS, MODE_PRIVATE).getBoolean("mic_on", false);
         buildUi();
         updateMicUi();
@@ -217,7 +213,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (lastIp.length() > 0) ipEdit.setText(lastIp);
         if (lastPort.length() > 0) portEdit.setText(lastPort);
         if (lastPairPort.length() > 0) pairPortEdit.setText(lastPairPort);
-        logEvent("简控 v0.4.4 启动：控制端 Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
+        logEvent("简控 v0.4.5 启动：控制端 Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
         File legacyPlainKey = new File(getFilesDir(), LEGACY_PLAIN_KEY_FILE);
         if (legacyPlainKey.exists() && legacyPlainKey.delete()) {
             logEvent("已清理旧版 5555 密钥文件（v2 起统一用标准 ADB 签名）");
@@ -318,7 +314,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         statusText = new TextView(this);
         statusText.setTextColor(Color.WHITE);
         statusText.setTextSize(13);
-        statusText.setText("简控 v0.4.4：连接 + 显示 + 触控 + 麦克风传声（不自动关闭） + 双向音量同步\n"
+        statusText.setText("简控 v0.4.5：连接 + 显示 + 触控 + 麦克风传声（不自动关闭） + 双向音量同步\n"
                 + "Android 11+ 无线调试：填配对端口+6位配对码点“配对”（只需一次）；连接端口会自动发现/回填，也可点“扫描 ADB 设备”\n"
                 + "长按此处看日志（约3秒）；传统 5555 首次勾选“一律允许/始终允许”并点“允许”后免重复授权");
         statusText.setLongClickable(true);
@@ -412,7 +408,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         scanRow.addView(scanStatus, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         panel.addView(scanRow);
 
-        // v0.4.3：麦克风传音开关（默认关；开启后目标机会用麦克风采集周围声音，包括说话声）。
+        // v0.4.3/v0.4.5：麦克风传音开关（默认关；开启后持续采集周围声音直到用户手动关闭，不做内容检测）。
         LinearLayout micRow = new LinearLayout(this);
         micRow.setOrientation(LinearLayout.HORIZONTAL);
         micRow.setPadding(0, dp(4), 0, 0);
@@ -1285,7 +1281,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         startDecoderIfReady();
                         startTouchLoop(host);
                         startVolumeSyncLoop();
-                        startMicWatchdog();
                         ui.post(new Runnable() {
                             @Override public void run() {
                                 panel.setVisibility(View.GONE);
@@ -1315,7 +1310,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     } else {
                         byte[] chunk = new byte[len];
                         in.readFully(chunk);
-                        lastAudioRxAt = SystemClock.elapsedRealtime();
                         while (!audioPcmQueue.offer(chunk)) audioPcmQueue.poll();
                     }
                 } else if (type == S_VIDEO && len >= 12) {
@@ -1621,16 +1615,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if (magic == AUDIO_MAGIC && rate <= 0 && !micEnabled) {
                 logEvent("麦克风传音开关：关（目标机未采集/未播放声音）");
             } else if (micEnabled) {
-                // v0.4.4：目标机采集中断（包括人声/噪音触发的系统抢占、助手断开）绝不自动关闭开关，
-                // 保持「传声开」并自动唤醒助手/重新请求采集。
-                logEvent("目标机麦克风采集中断：开关保持开启，不自动关闭，正在自动重连恢复…");
-                scheduleMicRecover();
+                // v0.4.5：不做任何自动关闭/自动重连，开关保持用户设定的「开」；需要重试由用户手动关掉再开。
+                logEvent("目标机麦克风暂时没出声：开关仍保持开启（不自动关闭）；可手动关掉再开启重试");
             } else {
                 logEvent("目标机麦克风暂时没出声：若刚开启请等助手连接；否则检查 RECORD_AUDIO 权限或目标机麦克风");
             }
             return;
         }
-        lastAudioRxAt = SystemClock.elapsedRealtime();
         if (audioTrack != null && rate == audioRate && ch == audioChannels) return;
         releaseAudioTrack();
         try {
@@ -1712,7 +1703,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         if (micEnabled == on) {
             updateMicUi();
-            if (on && connected) scheduleMicRecover(); // 已开启但采集缺失时兜底重连
             return;
         }
         micEnabled = on;
@@ -1742,7 +1732,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         final int sdk = activeTargetSdk;
         final String host = activeAdbHost;
         releaseAudioTrack();
-        lastAudioRxAt = SystemClock.elapsedRealtime();
         logEvent("正在开启麦克风传音，等待目标机声音…");
         Thread t = new Thread(new Runnable() {
             @Override public void run() {
@@ -1757,60 +1746,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 }
             }
         }, "jkc-mic-toggle-on");
-        t.setDaemon(true);
-        t.start();
-    }
-
-    /** v0.4.4：传音看门狗。超过 12 秒没收到任何音频包时不关闭开关，只触发自动重连恢复。 */
-    private void startMicWatchdog() {
-        Thread t = new Thread(new Runnable() {
-            @Override public void run() {
-                lastAudioRxAt = SystemClock.elapsedRealtime();
-                while (connected && !destroyed) {
-                    try { Thread.sleep(1500L); } catch (InterruptedException ie) { return; }
-                    if (!connected || destroyed || !micEnabled) continue;
-                    long now = SystemClock.elapsedRealtime();
-                    if (lastAudioRxAt <= 0L) {
-                        lastAudioRxAt = now;
-                        continue;
-                    }
-                    if (now - lastAudioRxAt > 12000L && now - lastMicRecoverAt > 12000L) {
-                        logEvent("超过 12 秒未收到目标机声音：开关保持开启，正在自动重连恢复…");
-                        scheduleMicRecover();
-                    }
-                }
-            }
-        }, "jkc-mic-watchdog");
-        t.setDaemon(true);
-        t.start();
-    }
-
-    /** v0.4.4：采集中断后自动恢复；保持 micEnabled/开关为开，仅重建目标机采集与播放。 */
-    private void scheduleMicRecover() {
-        if (!connected || !micEnabled || destroyed) return;
-        long now = SystemClock.elapsedRealtime();
-        if (now - lastMicRecoverAt < 1200L) return; // 防止配置/失败回调密集时刷屏
-        if (!micRecoverScheduled.compareAndSet(false, true)) return;
-        lastMicRecoverAt = now;
-        Thread t = new Thread(new Runnable() {
-            @Override public void run() {
-                try { Thread.sleep(1300L); } catch (InterruptedException ie) { micRecoverScheduled.set(false); return; }
-                micRecoverScheduled.set(false);
-                if (!connected || !micEnabled || destroyed) return;
-                final SelfAdb a = adb;
-                final int sdk = activeTargetSdk;
-                final String host = activeAdbHost;
-                if (host.length() == 0) return;
-                logEvent("自动重连麦克风传音（开关保持开启）…");
-                if (sdk < 30 && a != null) {
-                    prepareTargetMicHelper(a, sdk);
-                }
-                if (connected && micEnabled) {
-                    releaseAudioTrack();
-                    sendMicSwitchToRemote(true);
-                }
-            }
-        }, "jkc-mic-recover");
         t.setDaemon(true);
         t.start();
     }
@@ -1984,7 +1919,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         csd = null;
         pendingKeyFrame = null;
         touchQueue.clear();
-        lastAudioRxAt = 0L;
         ui.post(new Runnable() {
             @Override public void run() { scheduleSurfaceLayout(); }
         });

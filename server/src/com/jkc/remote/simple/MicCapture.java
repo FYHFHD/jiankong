@@ -12,7 +12,7 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 
 /**
- * 麦克风采集（v0.4.2）：
+ * 麦克风采集（v0.4.2；v0.4.5 删除全部静音/人声自动判断，只受用户开关控制）：
  * - Android 11+（SDK >= 30）：ADB Shell 自带 RECORD_AUDIO，直接用系统原生 AudioRecord(MIC) 采集。
  * - Android 9/10（SDK <= 29）：AOSP Shell 没有 RECORD_AUDIO，直接采集必被拒。
  *   控制端会通过 ADB 自动安装并授权「简控麦克风助手」APK（com.jkc.mic），由它用原生 AudioRecord(MIC) 采集，
@@ -117,25 +117,9 @@ final class MicCapture implements Runnable {
             log("mic helper stream started " + rate + "Hz " + channels + "ch source=MIC");
             sink.onMicReady(rate, channels);
             byte[] buf = new byte[Math.max(1024, (rate / 50) * channels * 2)];
-            boolean sawSignal = false;
-            long zeroSinceNs = 0L;
             int n;
+            // v0.4.5：不做任何静音/人声/内容检测，采集到音频就原样转发，直到用户关闭开关或连接断开。
             while (running && (n = in.read(buf)) > 0) {
-                // v0.4.4：有信号后突然变成全零（例如系统语音助手/语音检测抢占麦克风、隐私静音），
-                // 视为采集中断，交给上层自动重启；不改变用户开关状态。
-                if (hasNonZeroPcm(buf, n)) {
-                    sawSignal = true;
-                    zeroSinceNs = 0L;
-                } else if (sawSignal) {
-                    long nowNs = System.nanoTime();
-                    if (zeroSinceNs == 0L) {
-                        zeroSinceNs = nowNs;
-                    } else if (nowNs - zeroSinceNs > 2_500_000_000L) {
-                        log("mic helper stream became digital silence for 2.5s (system muted/took over mic), restart capture");
-                        if (running) sink.onMicFailed("digital silence");
-                        return;
-                    }
-                }
                 sink.offerAudio(buf, n);
             }
             if (running) {
@@ -208,9 +192,6 @@ final class MicCapture implements Runnable {
                 + (source == SRC_MIC ? "MIC" : "DEFAULT"));
         sink.onMicReady(rate, channels);
         byte[] buf = new byte[Math.max(1024, (rate / 50) * channels * 2)];
-        boolean sawSignal = false;
-        long zeroSinceNs = 0L;
-        boolean failureReported = false;
         try {
             while (running) {
                 int n;
@@ -221,21 +202,7 @@ final class MicCapture implements Runnable {
                     break;
                 }
                 if (n > 0) {
-                    // v0.4.4：有信号后突然全零超过 2.5 秒，视为被系统静音/语音助手抢占，自动重启采集。
-                    if (hasNonZeroPcm(buf, n)) {
-                        sawSignal = true;
-                        zeroSinceNs = 0L;
-                    } else if (sawSignal) {
-                        long nowNs = System.nanoTime();
-                        if (zeroSinceNs == 0L) {
-                            zeroSinceNs = nowNs;
-                        } else if (nowNs - zeroSinceNs > 2_500_000_000L) {
-                            log("mic capture became digital silence for 2.5s (system muted/took over mic), restart capture");
-                            failureReported = true;
-                            sink.onMicFailed("digital silence");
-                            break;
-                        }
-                    }
+                    // v0.4.5：不做任何静音/人声/内容检测，采集到音频就原样转发，直到用户关闭开关。
                     sink.offerAudio(buf, n);
                 } else if (n < 0) {
                     log("mic read error " + n);
@@ -248,19 +215,11 @@ final class MicCapture implements Runnable {
             record = null;
             try { rec.stop(); } catch (Throwable ignored) {}
             try { rec.release(); } catch (Throwable ignored) {}
-            if (running && !failureReported) {
+            if (running) {
                 log("mic capture stopped unexpectedly");
                 sink.onMicFailed("capture stopped");
             }
         }
-    }
-
-    private static boolean hasNonZeroPcm(byte[] buf, int len) {
-        int n = Math.min(len, buf == null ? 0 : buf.length);
-        for (int i = 0; i < n; i++) {
-            if (buf[i] != 0) return true;
-        }
-        return false;
     }
 
     private static String describe(Throwable t) {
