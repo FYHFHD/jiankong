@@ -88,9 +88,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 简控客户端 v0.4.8：连接 + 显示 + 触控 + 麦克风传声（纯手动开关、持续采集、无内容检测）+ 双向音量同步
+ * 简控客户端 v0.4.9：连接 + 显示 + 触控 + 麦克风传声（纯手动开关、持续采集、无内容检测）+ 双向音量同步
  * + 侧边悬浮操控台（2 列网格）+ 实时参数面板（默认关）+ 跟随目标横竖屏 + 局域网 ADB 扫描 + 首页连接面板二次改版
- * + 目标机麦克风助手只安装一次（按 versionCode 检查，已安装 v1.1 不再推送/覆盖安装）
+ * + 目标机麦克风助手只安装一次（以 `pm path` 是否已安装为准，已安装绝不 push/pm install；仅明确旧版时升级一次）
  * + Android 11+ 无线调试随机端口配对（TLS/SPAKE2）+ 智能全屏等比适配（不拉伸）+ 长按日志弹窗（约 3 秒）。
  *
  * 传统 5555：使用 App 私有目录持久化的 ADB 密钥 jkc_adb_key_v2.bin（标准 user@host 注释 + 手工 PKCS#1 SHA1 签名），
@@ -132,7 +132,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final String LEGACY_PLAIN_KEY_FILE = "jkc_adb_key.bin";
     private static final int LOG_MAX = 60;
 
-    private static final String APP_VERSION = "0.4.8";
+    private static final String APP_VERSION = "0.4.9";
     private static final int PANEL_PAD_DP = 18;
     private static final int UI_TEXT = 0xFFF1F5F9;
     private static final int UI_SUB = 0xFF9FB3C8;
@@ -2790,37 +2790,43 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             try {
                 logEvent("目标机 Android API " + (targetSdk < 0 ? "未知" : String.valueOf(targetSdk))
                         + "：检查免 root 麦克风助手（v1.1，versionCode=" + MIC_HELPER_VERSION_CODE + "）...");
-                // v0.4.8：只安装一次。先查目标机已安装的 versionCode 与录音权限；
-                // 已是 v1.1 时只补授权限/启动服务，不再 push、不再 pm install，彻底避免每次连接/切传声都重复安装。
-                String dump = dumpTargetMicHelper(a);
+                // v0.4.9：只安装一次的权威判断改为 `pm path`（v0.4.6 已验证在目标机可靠；v0.4.8 用
+                // dumpsys 解析 versionCode 在部分机型上可能无输出/超时，导致每次都误判为未安装而重复 pm install）。
+                // 只要目标机已存在 com.jkc.mic，就绝不 push、绝不 pm install；版本读取仅用于“旧版一次性升级”，读不到按已安装处理。
+                String path = a.shell("pm path " + MIC_HELPER_PKG + " 2>/dev/null", 3000L);
+                boolean installed = path != null && path.contains("package:");
+                String dump = installed ? dumpTargetMicHelper(a) : "";
                 int installedCode = dump.contains(MIC_HELPER_PKG) ? parseHelperVersionCode(dump) : -1;
-                if (installedCode >= MIC_HELPER_VERSION_CODE) {
-                    logEvent("目标机麦克风助手已安装 v1.1（versionCode=" + installedCode + "），跳过重复安装");
-                    ensureTargetMicHelperPermission(a, dump);
+                if (installed) {
+                    logEvent("目标机麦克风助手已安装（pm path 命中，versionCode=" + installedCode
+                            + "），跳过重复安装：不 push、不 pm install");
+                    boolean upgraded = getSharedPreferences(UI_PREFS, MODE_PRIVATE)
+                            .getBoolean("mic_helper_v11_upgraded", false);
+                    if (installedCode > 0 && installedCode < MIC_HELPER_VERSION_CODE && !upgraded) {
+                        logEvent("目标机麦克风助手为旧版（versionCode=" + installedCode + "），执行唯一一次升级到 v1.1");
+                        installTargetMicHelperOnce(a);
+                        getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit()
+                                .putBoolean("mic_helper_v11_upgraded", true).apply();
+                    }
                 } else {
-                    logEvent(installedCode > 0
-                            ? "目标机麦克风助手是旧版（versionCode=" + installedCode + "），仅升级一次到 v1.1"
-                            : "目标机未安装麦克风助手，仅安装一次 v1.1");
-                    File helper = extractAsset(ASSET_MIC_HELPER);
-                    a.push(helper, REMOTE_MIC_HELPER, 30000L);
-                    String ins = a.shell("pm install -r -g " + REMOTE_MIC_HELPER + " 2>&1", 30000L);
-                    logEvent("目标机麦克风助手安装：" + oneLine(ins));
-                    if (ins != null && ins.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE")) {
-                        logEvent("目标机旧助手签名不一致：卸载一次后重装 v1.1");
-                        a.shell("pm uninstall " + MIC_HELPER_PKG + " 2>&1", 10000L);
-                        ins = a.shell("pm install -r -g " + REMOTE_MIC_HELPER + " 2>&1", 30000L);
-                        logEvent("目标机麦克风助手安装（重试）：" + oneLine(ins));
+                    // pm path 失败（返回空/异常）也可能只是 shell 临时超时：先再确认一次，仍无 package: 才首次安装。
+                    if (path == null || path.trim().length() == 0) {
+                        try { Thread.sleep(150L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                        String path2 = a.shell("pm path " + MIC_HELPER_PKG + " 2>&1", 5000L);
+                        installed = path2 != null && path2.contains("package:");
+                        if (installed) {
+                            logEvent("目标机麦克风助手已安装（二次 pm path 命中），跳过重复安装");
+                        }
                     }
-                    String check = dumpTargetMicHelper(a);
-                    int afterCode = check.contains(MIC_HELPER_PKG) ? parseHelperVersionCode(check) : -1;
-                    if (afterCode < MIC_HELPER_VERSION_CODE) {
-                        logEvent("目标机麦克风助手安装未完成（当前 versionCode=" + afterCode
-                                + "），本次跳过启动；下次连接会再检查一次");
-                        return;
+                    if (!installed) {
+                        logEvent("目标机确认未安装麦克风助手，首次安装 v1.1（仅安装一次）");
+                        boolean ok = installTargetMicHelperOnce(a);
+                        if (!ok) return;
+                        getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit()
+                                .putBoolean("mic_helper_v11_upgraded", true).apply();
                     }
-                    logEvent("目标机麦克风助手 v1.1 安装完成（仅此一次，之后不再重复安装）");
-                    ensureTargetMicHelperPermission(a, check);
                 }
+                ensureTargetMicHelperPermission(a, dump);
                 if (isTargetMicServiceRunning(a)) {
                     logEvent("目标机麦克风助手服务已在运行，跳过重复启动");
                     return;
@@ -2835,11 +2841,40 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
+    /**
+     * 唯一允许执行 push/pm install 的入口。成功安装后不再主动调用；若目标机已存在包，调用方不会进入这里。
+     * 失败最多在当前这次连接内卸载重装一次（仅 INSTALL_FAILED_UPDATE_INCOMPATIBLE），不会循环。
+     */
+    private boolean installTargetMicHelperOnce(SelfAdb a) {
+        try {
+            File helper = extractAsset(ASSET_MIC_HELPER);
+            a.push(helper, REMOTE_MIC_HELPER, 30000L);
+            String ins = a.shell("pm install -r -g " + REMOTE_MIC_HELPER + " 2>&1", 30000L);
+            logEvent("目标机麦克风助手安装：" + oneLine(ins));
+            if (ins != null && ins.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE")) {
+                logEvent("目标机旧助手签名不一致：卸载一次后重装 v1.1");
+                a.shell("pm uninstall " + MIC_HELPER_PKG + " 2>&1", 10000L);
+                ins = a.shell("pm install -r -g " + REMOTE_MIC_HELPER + " 2>&1", 30000L);
+                logEvent("目标机麦克风助手安装（重试）：" + oneLine(ins));
+            }
+            String checkPath = a.shell("pm path " + MIC_HELPER_PKG + " 2>/dev/null", 3000L);
+            if (checkPath == null || !checkPath.contains("package:")) {
+                logEvent("目标机麦克风助手安装未完成（pm path 无结果），本次跳过启动；下次连接会先检查，不会重复安装已装好的助手");
+                return false;
+            }
+            logEvent("目标机麦克风助手 v1.1 安装完成（仅此一次，之后不再重复安装）");
+            return true;
+        } catch (Throwable t) {
+            logEvent("目标机麦克风助手安装异常（不会循环安装）：" + oneLine(String.valueOf(t.getMessage())));
+            return false;
+        }
+    }
+
     /** 读取目标机助手包的 versionCode 与录音权限状态（包不存在时输出为空）。 */
     private String dumpTargetMicHelper(SelfAdb a) {
         try {
             String out = a.shell("dumpsys package " + MIC_HELPER_PKG
-                    + " 2>/dev/null | grep -E 'versionCode=|RECORD_AUDIO' | head -n 8", 4000L);
+                    + " 2>/dev/null | grep -E 'versionCode=|RECORD_AUDIO' | head -n 8", 6000L);
             return out == null ? "" : out;
         } catch (Throwable t) {
             return "";
@@ -2864,10 +2899,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private void ensureTargetMicHelperPermission(SelfAdb a, String dump) {
         try {
             if (dump != null && dump.contains("RECORD_AUDIO: granted=true")) return;
-            if (dump != null && dump.contains("RECORD_AUDIO")) {
-                String grant = a.shell("pm grant " + MIC_HELPER_PKG + " android.permission.RECORD_AUDIO 2>&1", 4000L);
-                logEvent("目标机麦克风助手录音权限补授：" + oneLine(grant));
-            }
+            // 版本/权限 dump 读不到时也直接补授：pm grant 是幂等的，不会弹安装界面，也不会重装助手。
+            String grant = a.shell("pm grant " + MIC_HELPER_PKG + " android.permission.RECORD_AUDIO 2>&1", 4000L);
+            logEvent("目标机麦克风助手录音权限确认：" + oneLine(grant));
         } catch (Throwable ignored) {}
     }
 

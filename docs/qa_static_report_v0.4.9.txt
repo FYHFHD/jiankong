@@ -1,0 +1,33 @@
+简控 v0.4.9 静态核对报告
+
+一、版本与产物
+- 客户端 AndroidManifest.xml：versionCode=30 / versionName=0.4.9；package com.jkc.remote.simple；minSdk 24 / targetSdk 28；权限 INTERNET + RECORD_AUDIO。
+- 目标机助手 AndroidManifest.xml：package com.jkc.mic；versionCode=2 / versionName=1.1（本版未改）。
+- aapt dump badging：package name='com.jkc.remote.simple' versionCode='30' versionName='0.4.9'。
+- 客户端 APK：简控-v0.4.9.apk，177,474 字节，SHA-256 9523db43e0df91baadd82e241ab03445c58339d3694fdbb4a81b4077191147b4。
+- APK 签名：v2=true / v3=true；证书 SHA-256 6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9（与 v0.2.0–v0.4.8 一致，可直接覆盖安装）。
+- 构建产物：build/classes.dex（125,184 字节，SHA-256 f4672fdad848fa0e1dc8ce5b3f1a0aedef7921d2a306a0b0e61a14e1db18ff21）；client/assets/jkc_simple_server.dex（31,240 字节，SHA-256 1ff5aefd1075fc1a7eaa682b947fbd79ef2dfe0ba39ab9d188726b9f4c7df304，未改）；client/assets/jkc_mic_helper.apk（12,432 字节，SHA-256 13ad59eb6bee56cf5d2e3c23899f16f3f13b4fcb1628cfdb193e5aae0a4ce92f，未改）。
+- 客户端 APK 内 assets/jkc_simple_server.dex 与 assets/jkc_mic_helper.apk 的 SHA-256 分别与构建产物一致。
+
+二、麦克风助手只安装一次核对（v0.4.9 改为 pm path 权威判据）
+- [PASS] prepareTargetMicHelper 先执行 `pm path com.jkc.mic 2>/dev/null`（3s）；结果含 `package:` 即视为已安装。
+- [PASS] 已安装分支只记录日志「跳过重复安装：不 push、不 pm install」，不调用 extractAsset/push/pm install；不再依据 dumpsys versionCode 判断是否已安装。
+- [PASS] `pm path` 首次为空时等待 150ms 用 `pm path ... 2>&1`（5s）复检；二次命中同样跳过安装。
+- [PASS] 仅两次 pm path 均无 `package:` 才调用唯一的 installTargetMicHelperOnce()：extractAsset → push → `pm install -r -g`；仅明确返回 INSTALL_FAILED_UPDATE_INCOMPATIBLE 时 uninstall 一次再装一次。
+- [PASS] 安装后使用 `pm path com.jkc.mic` 复核是否真的装上；未装上则记录「安装未完成」并返回，不启动服务、不循环重试。
+- [PASS] dumpsys 仅用于旧版一次性升级判断：只有 0 < versionCode < 2 且 SharedPreferences `mic_helper_v11_upgraded` 为 false 才升级一次；升级后写 true，此后永不再安装。
+- [PASS] installedCode <= 0（dumpsys 空/超时/格式不同）按已安装处理，不进入安装分支。
+- [PASS] ensureTargetMicHelperPermission：dump 无 `RECORD_AUDIO: granted=true` 时执行幂等 `pm grant com.jkc.mic android.permission.RECORD_AUDIO`（不重装、不弹安装）。
+- [PASS] isTargetMicServiceRunning：dumpsys activity services com.jkc.mic | grep -c 'MicService'，非 0 跳过启动。
+- [PASS] targetSdk >= 30（Android 11+）直接 return，不安装助手。
+- [PASS] 源码全量检索：push / pm install 只存在于 installTargetMicHelperOnce 一处；prepareTargetMicHelper 在 pm path 命中时不会调用它。
+- [PASS] 客户端 dex 含字符串：跳过重复安装：不 push、不 pm install / pm path 命中 / 二次 pm path 命中 / 确认未安装麦克风助手，首次安装 v1.1（仅安装一次） / 仅此一次，之后不再重复安装 / v0.4.9；不含 v0.4.8。
+- [INFO] 未真机验证：需在 Android 9/10 目标机上实测：装 v0.4.9 后连接、断开重连、切换传声多次，日志只应出现「已安装（pm path 命中），跳过重复安装」，不应再出现「目标机麦克风助手安装：」。
+
+三、构建与测试
+- [PASS] 服务端/客户端/助手 android-36 SDK 编译通过（javac -source 8 -target 8）。
+- [PASS] R8 压缩服务端/客户端通过，生成 build/classes.dex 与 client/assets/jkc_simple_server.dex（服务端 hash 与 v0.4.8 一致）。
+- [PASS] 麦克风助手 APK 未改，assets 内 hash 与 v0.4.8 一致；客户端 assets 内 server dex / helper apk 与构建产物 hash 一致。
+- [PASS] 客户端 APK zipalign + apksigner v2/v3 验签通过。
+- [PASS] JVM 自检 50/50；SPAKE2 BoringSSL oracle 512/512。
+- [INFO] 未真机实测：当前环境无 Android 真机/模拟器；助手不重复安装需用户真机确认。
