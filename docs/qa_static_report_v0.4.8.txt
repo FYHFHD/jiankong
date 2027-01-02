@@ -1,0 +1,43 @@
+简控 v0.4.8 静态核对报告
+
+一、版本与产物
+- 客户端 AndroidManifest.xml：versionCode=29 / versionName=0.4.8；package com.jkc.remote.simple；minSdk 24 / targetSdk 28；权限 INTERNET + RECORD_AUDIO。
+- 目标机助手 AndroidManifest.xml：package com.jkc.mic；versionCode=2 / versionName=1.1（本版未改）。
+- aapt dump badging：package name='com.jkc.remote.simple' versionCode='29' versionName='0.4.8'。
+- 客户端 APK：简控-v0.4.8.apk，177,474 字节，SHA-256 8893c68e3ce0c3b7799d60e57970d411684fde802ba3e3746ac335880d904812。
+- APK 签名：v2=true / v3=true；证书 SHA-256 6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9（与 v0.2.0–v0.4.7 一致，可直接覆盖安装）。
+- 构建产物：build/classes.dex（124,580 字节，SHA-256 f412e7be54546fae33865b9248124a8f8535a2317f4675005c74f1641559aa1d）；client/assets/jkc_simple_server.dex（31,240 字节，SHA-256 1ff5aefd1075fc1a7eaa682b947fbd79ef2dfe0ba39ab9d188726b9f4c7df304，未改）；client/assets/jkc_mic_helper.apk（12,432 字节，SHA-256 13ad59eb6bee56cf5d2e3c23899f16f3f13b4fcb1628cfdb193e5aae0a4ce92f，未改）。
+- 客户端 APK 内 assets/jkc_simple_server.dex 与 assets/jkc_mic_helper.apk 的 SHA-256 分别与构建产物一致。
+
+二、麦克风助手只安装一次核对
+- [PASS] MIC_HELPER_VERSION_CODE=2；prepareTargetMicHelper 先执行 dumpTargetMicHelper（dumpsys package com.jkc.mic | grep -E 'versionCode=|RECORD_AUDIO'），再决定是否安装。
+- [PASS] parseHelperVersionCode 仅在 dump 含 com.jkc.mic 时采信 versionCode=；未安装/查询失败返回 -1，不会把其它包的 versionCode 误判为已安装。
+- [PASS] installedCode >= 2 分支：不 extractAsset、不 push、不执行 pm install；仅输出「跳过重复安装」日志，并在 RECORD_AUDIO 未授权时补 pm grant。
+- [PASS] installedCode < 2 或未安装分支：extractAsset → push → pm install -r -g；仅 INSTALL_FAILED_UPDATE_INCOMPATIBLE 时 uninstall 一次再装；安装后 dump 校验 versionCode>=2，失败只记录、不循环安装。
+- [PASS] ensureTargetMicHelperPermission：dump 含 RECORD_AUDIO 且非 granted=true 时仅 pm grant，不重装。
+- [PASS] isTargetMicServiceRunning：dumpsys activity services com.jkc.mic | grep -c 'MicService'，已运行跳过 am start-foreground-service，避免重复启动；未运行才启动。
+- [PASS] targetSdk >= 30（Android 11+）直接 return，不安装助手。
+- [PASS] 客户端 dex 含字符串：跳过重复安装 / 仅安装一次 v1.1 / 目标机麦克风助手服务已在运行，跳过重复启动 / 跳过重复启动。
+- [PASS] 源码全量检索：prepareTargetMicHelper 的调用点仍为 2 处（连接时、开启传声时），但内部已改为先查后装；不存在无条件 push/pm install 的旧代码。
+- [INFO] 未真机验证：需在 Android 9/10 目标机上实测「首次安装一次、后续连接/切换传声不再出现安装」。
+
+三、首页界面静态核对
+- [PASS] panel 为全屏深色三段渐变（#050C17/#091A2F/#0E2745）；ScrollView fillViewport + 内容顶/底 Space(6dp, weight=1) 自适应垂直居中；PANEL_PAD_DP=18 并叠加挖孔 inset。
+- [PASS] 品牌区：48dp 蓝青渐变「简」徽标 +「简控」24sp +「无客户端 · ADB 内网直连」+ v0.4.8 胶囊标签。
+- [PASS] 主连接卡片：20dp 圆角、深蓝渐变 #162E4D→#0C1B30、细亮描边、4dp 阴影；状态圆点 statusDot 随状态变色（已连接 #34D399、失败/断开 #FB7185、其余 #38BDF8）；状态文字最多 2 行截断；「日志」胶囊按钮。
+- [PASS] 连接目标：IP 输入框 weight 1.6 / 端口输入框 weight 0.72、高 50dp、14dp 圆角、聚焦蓝描边；52dp 全宽渐变主按钮「连接目标设备」。
+- [PASS] 「无线调试与附近设备」合并卡片（18dp 圆角、15dp 内边距）：配对端口/配对码/74dp 配对按钮同行高 46dp；说明 2 行内截断；1dp 分隔线；124dp 扫描按钮 + 状态文本 3 行内截断；scanResults 列表保留。
+- [PASS] 使用提示卡片：三条 makeTipRow 单行短句；麦克风传声紧凑单行卡片（36dp「声」徽标 + 标题/说明 + 蓝灰 Switch）；页脚一行。
+- [PASS] 统一样式：所有按钮 setAllCaps(false)/粗体/去默认最小宽高与状态动画/letterSpacing 0.03/圆角 15dp 主、13dp 次；输入框统一 styleUiInput 14dp 内边距/14sp；卡片 18dp 圆角。
+- [PASS] 直接 statusText.setText 的 UI 线程写点均改为 applyStatusUi，状态圆点与文字同步；postStatus 走 setStatusUi（主线程 post）。
+- [PASS] ensurePlaced 增加宽高为 0 时的延迟重试（50ms × 最多 40 次）。
+- [PASS] 连接后 panel setVisibility(GONE)、断开恢复 VISIBLE，侧边操控台/参数面板/日志弹窗/传声逻辑未改。
+- [INFO] 未真机验证：高屏/小屏实际观感、状态圆点颜色与控件间距需用户真机确认。
+
+四、构建与测试
+- [PASS] 服务端/客户端/助手 android-36 SDK 编译通过（javac -source 8 -target 8）。
+- [PASS] R8 压缩服务端/客户端通过，生成 build/classes.dex 与 client/assets/jkc_simple_server.dex（服务端 hash 与 v0.4.7 一致）。
+- [PASS] 麦克风助手 APK 未改，assets 内 hash 与 v0.4.7 一致；客户端 assets 内 server dex / helper apk 与构建产物 hash 一致。
+- [PASS] 客户端 APK zipalign + apksigner v2/v3 验签通过。
+- [PASS] JVM 自检 50/50；SPAKE2 BoringSSL oracle 512/512。
+- [INFO] 未真机实测：当前环境无 Android 真机/模拟器；助手只安装一次与首页排版需用户真机验证。
