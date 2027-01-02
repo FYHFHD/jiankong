@@ -383,10 +383,9 @@ public final class Server {
         MicCapture micCapture;
         volatile boolean micEnabled = false; // 开关默认关闭，由客户端 C_AUDIO_MIC 命令开启
         volatile int micGeneration = 0;
-        volatile int micState = -2; // 0=starting, 1=ready, -1=failed, -2=disabled
+        volatile int micState = -2; // 0=starting/waiting, 1=ready, -2=disabled
         volatile boolean micConfigDirty = true;
         volatile int micRate, micCh;
-        volatile String micError = "";
         boolean audioConfigSent;
         int audioConfigRate = -2;
         int audioConfigCh = -1;
@@ -618,9 +617,9 @@ public final class Server {
         }
 
         /**
-         * v0.4.5：传音开关完全由用户控制。
-         * 收到客户端 C_AUDIO_MIC=1 就启动并持续采集；收到 C_AUDIO_MIC=0 才停止。
-         * 不做任何人声/静音检测，不因采集内容自动关闭，也不自动重启/切换开关。
+         * v0.4.7：传音开关完全由用户控制，且采集过程不做任何内容检测。
+         * 收到客户端 C_AUDIO_MIC=1 就启动采集；MicCapture 内部常驻采集/重连，不会自行退出；
+         * 只有收到 C_AUDIO_MIC=0 或连接断开才会 stop()。
          */
         void setMicEnabled(boolean enabled) {
             synchronized (micLock) {
@@ -634,7 +633,6 @@ public final class Server {
                     micCapture = null;
                     if (old != null) old.stop();
                     audioQueue.clear();
-                    micError = "";
                     micRate = 0;
                     micCh = 0;
                     micState = -2;
@@ -648,7 +646,6 @@ public final class Server {
                 micCapture = null;
                 if (old != null) old.stop();
                 audioQueue.clear();
-                micError = "";
                 micRate = 0;
                 micCh = 0;
                 final int gen = ++micGeneration;
@@ -658,14 +655,6 @@ public final class Server {
                         if (!alive || gen != micGeneration || !micEnabled) return;
                         Session.this.onMicReady(rate, channels);
                     }
-                    @Override public void onMicFailed(String error) {
-                        if (!alive || gen != micGeneration || !micEnabled) return;
-                        // 采集失败不自动关闭开关；仅记录失败并让服务端不再发送旧音频，等待用户手动关/开或重连。
-                        Session.this.onMicFailed(error);
-                        synchronized (micLock) {
-                            if (gen == micGeneration) micCapture = null;
-                        }
-                    }
                     @Override public void offerAudio(byte[] data, int len) {
                         if (!alive || gen != micGeneration || !micEnabled) return;
                         Session.this.offerAudio(data, len);
@@ -673,7 +662,7 @@ public final class Server {
                 };
                 micCapture = new MicCapture(sink);
                 micCapture.start();
-                log("mic switch: ON (capturing microphone)");
+                log("mic switch: ON (continuous capture, no content detection)");
             }
         }
 
@@ -681,11 +670,6 @@ public final class Server {
             micRate = rate;
             micCh = channels;
             micState = 1;
-        }
-
-        @Override public void onMicFailed(String error) {
-            micError = error == null ? "" : error;
-            micState = -1;
         }
 
         @Override public void offerAudio(byte[] data, int len) {
@@ -721,7 +705,8 @@ public final class Server {
                     if (chunk == null) break;
                     sendPacket(S_AUDIO, chunk, 0, chunk.length);
                 }
-            } else if (st == -1 || st == -2) {
+            } else if (st == -2) {
+                // 只有用户关闭传音才会发送 rate=0；采集重试期间保持原播放配置不变。
                 if (!audioConfigSent || audioConfigRate != 0) {
                     byte[] h = new byte[16];
                     putInt(h, 0, MIC_MAGIC);

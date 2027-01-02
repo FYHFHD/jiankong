@@ -10,8 +10,10 @@ import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioManager;
@@ -46,6 +48,7 @@ import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -83,7 +86,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 简控客户端 v0.4.6：连接 + 显示 + 触控 + 麦克风传声（纯手动开关）+ 双向音量同步 + 侧边悬浮操控台（2 列网格）+ 实时参数面板（默认关）+ 跟随目标横竖屏 + 局域网 ADB 扫描
+ * 简控客户端 v0.4.7：连接 + 显示 + 触控 + 麦克风传声（纯手动开关、持续采集、无内容检测）+ 双向音量同步
+ * + 侧边悬浮操控台（2 列网格）+ 实时参数面板（默认关）+ 跟随目标横竖屏 + 局域网 ADB 扫描 + 首页连接面板改版
  * + Android 11+ 无线调试随机端口配对（TLS/SPAKE2）+ 智能全屏等比适配（不拉伸）+ 长按日志弹窗（约 3 秒）。
  *
  * 传统 5555：使用 App 私有目录持久化的 ADB 密钥 jkc_adb_key_v2.bin（标准 user@host 注释 + 手工 PKCS#1 SHA1 签名），
@@ -124,6 +128,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final String LEGACY_PLAIN_KEY_FILE = "jkc_adb_key.bin";
     private static final int LOG_MAX = 60;
 
+    private static final String APP_VERSION = "0.4.7";
+    private static final int PANEL_PAD_DP = 16;
+    private static final int UI_TEXT = 0xFFF1F5F9;
+    private static final int UI_SUB = 0xFF9FB3C8;
+    private static final int UI_MUTED = 0xFF7087A0;
+    private static final int UI_ACCENT = 0xFF38BDF8;
+    private final Object micHelperLock = new Object();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private FitFrameLayout root;
     private SurfaceView surfaceView;
@@ -258,7 +269,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (lastIp.length() > 0) ipEdit.setText(lastIp);
         if (lastPort.length() > 0) portEdit.setText(lastPort);
         if (lastPairPort.length() > 0) pairPortEdit.setText(lastPairPort);
-        logEvent("简控 v0.4.6 启动：控制端 Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
+        logEvent("简控 v" + APP_VERSION + " 启动：控制端 Android " + Build.VERSION.RELEASE + "（API " + Build.VERSION.SDK_INT + "）");
         File legacyPlainKey = new File(getFilesDir(), LEGACY_PLAIN_KEY_FILE);
         if (legacyPlainKey.exists() && legacyPlainKey.delete()) {
             logEvent("已清理旧版 5555 密钥文件（v2 起统一用标准 ADB 签名）");
@@ -349,19 +360,82 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
         });
 
+        // v0.4.7：初始连接页改版——深色渐变背景 + 圆角卡片 + 统一输入框/按钮风格，可上下滚动。
         panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setBackgroundColor(0xCC101010);
-        panel.setPadding(dp(10), dp(10), dp(10), dp(10));
+        GradientDrawable pageBg = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xFF060D18, 0xFF0B1A2E, 0xFF102843});
+        pageBg.setDither(true);
+        panel.setBackground(pageBg);
+        panel.setPadding(dp(PANEL_PAD_DP), dp(PANEL_PAD_DP), dp(PANEL_PAD_DP), dp(PANEL_PAD_DP));
+        panel.setClickable(true);
         root.addView(panel, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        statusText = new TextView(this);
-        statusText.setTextColor(Color.WHITE);
-        statusText.setTextSize(13);
-        statusText.setText("简控 v0.4.6：连接 + 显示 + 触控 + 麦克风传声（不自动关闭） + 双向音量同步\n"
-                + "Android 11+ 无线调试：填配对端口+6位配对码点“配对”（只需一次）；连接端口会自动发现/回填，也可点“扫描 ADB 设备”\n"
-                + "长按此处看日志（约3秒）；传统 5555 首次勾选“一律允许/始终允许”并点“允许”后免重复授权");
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        panel.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(2), dp(4), dp(2), dp(24));
+        scroll.addView(content, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 品牌标题行
+        LinearLayout brand = new LinearLayout(this);
+        brand.setOrientation(LinearLayout.HORIZONTAL);
+        brand.setGravity(Gravity.CENTER_VERTICAL);
+        TextView logo = makeUiText("简", 21, Color.WHITE, true);
+        logo.setGravity(Gravity.CENTER);
+        logo.setBackground(gradientBg(0xFF0EA5E9, 0xFF2563EB, 14, 0));
+        logo.setElevation(dp(3));
+        brand.addView(logo, new LinearLayout.LayoutParams(dp(46), dp(46)));
+        LinearLayout brandCol = new LinearLayout(this);
+        brandCol.setOrientation(LinearLayout.VERTICAL);
+        brandCol.addView(makeUiText("简控", 25, UI_TEXT, true));
+        TextView brandSub = makeUiText("无客户端 · ADB 内网直连", 12, UI_SUB, false);
+        brandSub.setLetterSpacing(0.03f);
+        LinearLayout.LayoutParams bsubLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bsubLp.topMargin = dp(2);
+        brandCol.addView(brandSub, bsubLp);
+        LinearLayout.LayoutParams bcolLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        bcolLp.leftMargin = dp(12);
+        brand.addView(brandCol, bcolLp);
+        TextView verChip = makeUiText("v" + APP_VERSION, 11, UI_ACCENT, true);
+        verChip.setGravity(Gravity.CENTER);
+        verChip.setPadding(dp(9), dp(4), dp(9), dp(4));
+        verChip.setBackground(roundedBg(0x1F38BDF8, 0x5538BDF8, 99));
+        brand.addView(verChip);
+        LinearLayout.LayoutParams brandLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        brandLp.bottomMargin = dp(16);
+        content.addView(brand, brandLp);
+
+        // 状态卡片
+        LinearLayout statusCard = makeUiCard();
+        LinearLayout statusHead = new LinearLayout(this);
+        statusHead.setOrientation(LinearLayout.HORIZONTAL);
+        statusHead.setGravity(Gravity.CENTER_VERTICAL);
+        statusHead.addView(makeUiText("●", 10, 0xFF34D399, false));
+        TextView statusLabel = makeUiText(" 连接状态", 11, UI_SUB, true);
+        statusHead.addView(statusLabel);
+        TextView statusHint = makeUiText("长按查看日志", 10, UI_MUTED, false);
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        hintLp.leftMargin = dp(8);
+        statusHint.setGravity(Gravity.END);
+        statusHead.addView(statusHint, hintLp);
+        statusCard.addView(statusHead);
+
+        statusText = makeUiText("", 12, 0xFFC7D7E8, false);
+        statusText.setLineSpacing(dp(3), 1f);
+        statusText.setText("简控 v" + APP_VERSION + " · 连接后显示画面 / 触控 / 传声\n"
+                + "Android 11+ 无线调试：先填配对端口 + 6 位配对码点“配对”（仅一次），连接端口会自动发现\n"
+                + "传统 5555：首次在目标机勾选“始终允许”并点“允许”即可");
         statusText.setLongClickable(true);
         statusText.setOnLongClickListener(new View.OnLongClickListener() {
             @Override public boolean onLongClick(View v) {
@@ -369,117 +443,144 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 return true;
             }
         });
-        panel.addView(statusText);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        statusLp.topMargin = dp(8);
+        statusCard.addView(statusText, statusLp);
+        content.addView(statusCard, cardLp());
 
+        // 连接目标卡片
+        LinearLayout connCard = makeUiCard();
+        addSectionHeader(connCard, "连接目标", "输入目标设备的局域网 IP 与 ADB 端口");
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(0, dp(8), 0, 0);
+        row.setGravity(Gravity.CENTER_VERTICAL);
 
         ipEdit = new EditText(this);
-        ipEdit.setHint("目标IP");
+        styleUiInput(ipEdit, "目标 IP", InputType.TYPE_CLASS_TEXT);
         ipEdit.setText("192.168.1.15");
-        ipEdit.setTextColor(Color.WHITE);
-        ipEdit.setHintTextColor(0xFF888888);
-        ipEdit.setInputType(InputType.TYPE_CLASS_TEXT);
-        ipEdit.setSingleLine(true);
-        row.addView(ipEdit, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.6f));
+        row.addView(ipEdit, new LinearLayout.LayoutParams(0, dp(48), 1.55f));
 
         portEdit = new EditText(this);
-        portEdit.setHint("ADB端口");
+        styleUiInput(portEdit, "ADB 端口", InputType.TYPE_CLASS_NUMBER);
         portEdit.setText(String.valueOf(DEFAULT_ADB_PORT));
-        portEdit.setTextColor(Color.WHITE);
-        portEdit.setHintTextColor(0xFF888888);
-        portEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
-        portEdit.setSingleLine(true);
-        row.addView(portEdit, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f));
+        LinearLayout.LayoutParams portLp = new LinearLayout.LayoutParams(0, dp(48), 0.75f);
+        portLp.leftMargin = dp(8);
+        row.addView(portEdit, portLp);
 
         connectBtn = new Button(this);
-        connectBtn.setText("连接");
+        styleUiButton(connectBtn, true, 15);
+        connectBtn.setText("连接目标设备");
         connectBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { startConnect(); }
         });
-        row.addView(connectBtn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        panel.addView(row);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowLp.topMargin = dp(12);
+        connCard.addView(row, rowLp);
+        LinearLayout.LayoutParams connectLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
+        connectLp.topMargin = dp(12);
+        connCard.addView(connectBtn, connectLp);
+        content.addView(connCard, cardLp());
 
-        // Android 11+ 无线调试配对：目标机“使用配对码配对设备”弹窗里的随机端口 + 6 位配对码。
+        // 无线调试配对卡片
+        LinearLayout pairCard = makeUiCard();
+        addSectionHeader(pairCard, "无线调试配对", "Android 11+ 首次连接使用，配对一次即可复用");
         LinearLayout pairRow = new LinearLayout(this);
         pairRow.setOrientation(LinearLayout.HORIZONTAL);
-        pairRow.setPadding(0, dp(4), 0, 0);
+        pairRow.setGravity(Gravity.CENTER_VERTICAL);
 
         pairPortEdit = new EditText(this);
-        pairPortEdit.setHint("配对端口");
-        pairPortEdit.setTextColor(Color.WHITE);
-        pairPortEdit.setHintTextColor(0xFF888888);
-        pairPortEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
-        pairPortEdit.setSingleLine(true);
-        pairRow.addView(pairPortEdit, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        styleUiInput(pairPortEdit, "配对端口", InputType.TYPE_CLASS_NUMBER);
+        pairRow.addView(pairPortEdit, new LinearLayout.LayoutParams(0, dp(46), 1f));
 
         pairCodeEdit = new EditText(this);
-        pairCodeEdit.setHint("配对码(6位)");
-        pairCodeEdit.setTextColor(Color.WHITE);
-        pairCodeEdit.setHintTextColor(0xFF888888);
-        pairCodeEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
-        pairCodeEdit.setSingleLine(true);
-        pairRow.addView(pairCodeEdit, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        styleUiInput(pairCodeEdit, "6 位配对码", InputType.TYPE_CLASS_NUMBER);
+        LinearLayout.LayoutParams codeLp = new LinearLayout.LayoutParams(0, dp(46), 0.9f);
+        codeLp.leftMargin = dp(8);
+        pairRow.addView(pairCodeEdit, codeLp);
 
         pairBtn = new Button(this);
+        styleUiButton(pairBtn, false, 14);
         pairBtn.setText("配对");
         pairBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { startPair(); }
         });
-        pairRow.addView(pairBtn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        panel.addView(pairRow);
+        LinearLayout.LayoutParams pairBtnLp = new LinearLayout.LayoutParams(dp(78), dp(46));
+        pairBtnLp.leftMargin = dp(8);
+        pairRow.addView(pairBtn, pairBtnLp);
+        LinearLayout.LayoutParams pairRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pairRowLp.topMargin = dp(12);
+        pairCard.addView(pairRow, pairRowLp);
+        TextView pairNote = makeUiText("配对端口是目标机“使用配对码配对设备”弹窗里的随机端口；连接端口填无线调试主页面的端口。",
+                11, UI_MUTED, false);
+        pairNote.setLineSpacing(dp(2), 1f);
+        LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        noteLp.topMargin = dp(8);
+        pairCard.addView(pairNote, noteLp);
+        content.addView(pairCard, cardLp());
 
-        // 扫描同一 Wi-Fi 网段的 ADB 设备（5555 端口）；点结果一键填入 IP 和端口。
-        LinearLayout scanRow = new LinearLayout(this);
-        scanRow.setOrientation(LinearLayout.HORIZONTAL);
-        scanRow.setPadding(0, dp(4), 0, 0);
-        scanRow.setGravity(Gravity.CENTER_VERTICAL);
+        // 扫描卡片
+        LinearLayout scanCard = makeUiCard();
+        addSectionHeader(scanCard, "附近设备", "同一 Wi-Fi 下自动扫描 5555 端口与无线调试服务");
         scanBtn = new Button(this);
+        styleUiButton(scanBtn, false, 14);
         scanBtn.setText("扫描 ADB 设备");
-        scanBtn.setAllCaps(false);
         scanBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { startScan(); }
         });
-        scanRow.addView(scanBtn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        scanStatus = new TextView(this);
-        scanStatus.setText("同一 Wi-Fi 扫描 5555 端口（随机端口请手动填配对/连接端口）");
-        scanStatus.setTextColor(0xFFBBBBBB);
-        scanStatus.setTextSize(12);
-        scanStatus.setPadding(dp(8), 0, 0, 0);
-        scanRow.addView(scanStatus, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        panel.addView(scanRow);
+        LinearLayout.LayoutParams scanBtnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
+        scanBtnLp.topMargin = dp(12);
+        scanCard.addView(scanBtn, scanBtnLp);
+        scanStatus = makeUiText("同一 Wi-Fi 扫描 5555 端口（随机端口请手动填配对/连接端口）", 11.5f, UI_MUTED, false);
+        scanStatus.setLineSpacing(dp(2), 1f);
+        LinearLayout.LayoutParams scanStatusLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        scanStatusLp.topMargin = dp(8);
+        scanCard.addView(scanStatus, scanStatusLp);
+        scanResults = new LinearLayout(this);
+        scanResults.setOrientation(LinearLayout.VERTICAL);
+        scanCard.addView(scanResults, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        content.addView(scanCard, cardLp());
 
-        // v0.4.3/v0.4.6：麦克风传音开关（默认关；开启后持续采集周围声音直到用户手动关闭，不做内容检测）。
-        LinearLayout micRow = new LinearLayout(this);
-        micRow.setOrientation(LinearLayout.HORIZONTAL);
-        micRow.setPadding(0, dp(4), 0, 0);
-        micRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView micLabel = new TextView(this);
-        micLabel.setText("麦克风传音（开=持续传周围声音/说话声，不会自动关闭；需手动关）");
-        micLabel.setTextColor(0xFFFFD8A0);
-        micLabel.setTextSize(12);
-        micRow.addView(micLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        // 麦克风传音卡片
+        LinearLayout micCard = makeUiCard();
+        micCard.setOrientation(LinearLayout.HORIZONTAL);
+        micCard.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout micCol = new LinearLayout(this);
+        micCol.setOrientation(LinearLayout.VERTICAL);
+        micCol.addView(makeUiText("麦克风传声", 15, UI_TEXT, true));
+        TextView micDesc = makeUiText("开启后持续采集目标机周围声音，只由你手动关闭", 11.5f, UI_SUB, false);
+        LinearLayout.LayoutParams micDescLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        micDescLp.topMargin = dp(3);
+        micCol.addView(micDesc, micDescLp);
+        micCard.addView(micCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         micSwitch = new Switch(this);
-        micSwitch.setTextOff("关");
-        micSwitch.setTextOn("开");
-        micSwitch.setTextColor(Color.WHITE);
+        micSwitch.setShowText(false);
+        micSwitch.setTextOn("");
+        micSwitch.setTextOff("");
         micSwitch.setChecked(micEnabled);
+        micSwitch.setContentDescription("麦克风传声开关");
+        micSwitch.setThumbTintList(new ColorStateList(
+                new int[][]{ {android.R.attr.state_checked}, {} },
+                new int[]{0xFFFFFFFF, 0xFFB6C2D1}));
+        micSwitch.setTrackTintList(new ColorStateList(
+                new int[][]{ {android.R.attr.state_checked}, {} },
+                new int[]{0xFF0EA5E9, 0xFF334155}));
         micSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                 setMicEnabled(isChecked, true);
             }
         });
-        micRow.addView(micSwitch, new LinearLayout.LayoutParams(
+        micCard.addView(micSwitch, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        panel.addView(micRow);
-
-        scanResults = new LinearLayout(this);
-        scanResults.setOrientation(LinearLayout.VERTICAL);
-        panel.addView(scanResults);
+        content.addView(micCard, cardLp());
 
         // v0.4.6：侧边悬浮操控台。旧版 6 个 56dp 单列文字按钮又高又挤；改为圆角深色卡片 + 两列网格：
         // 顶部窄条放拖动/隐藏，下面 返回|主页、多任务|传声、参数（整行），宽度固定 126dp，高度约 166dp。
@@ -622,6 +723,104 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
         logLp.setMargins(dp(10), dp(10), dp(10), dp(10));
         root.addView(logPopup, logLp);
+    }
+
+    private TextView makeUiText(String text, float sp, int color, boolean bold) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setIncludeFontPadding(false);
+        return t;
+    }
+
+    private GradientDrawable gradientBg(int start, int end, int radiusDp, int strokeColor) {
+        GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{start, end});
+        g.setShape(GradientDrawable.RECTANGLE);
+        g.setCornerRadius(dp(radiusDp));
+        if (strokeColor != 0) g.setStroke(Math.max(1, dp(1)), strokeColor);
+        return g;
+    }
+
+    private LinearLayout makeUiCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(roundedBg(0xE6101E33, 0x334A6B8F, 16));
+        card.setPadding(dp(14), dp(13), dp(14), dp(14));
+        card.setElevation(dp(2));
+        return card;
+    }
+
+    private LinearLayout.LayoutParams cardLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(12);
+        return lp;
+    }
+
+    private void addSectionHeader(LinearLayout card, String title, String subtitle) {
+        card.addView(makeUiText(title, 15, UI_TEXT, true));
+        TextView sub = makeUiText(subtitle, 11, UI_MUTED, false);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(3);
+        card.addView(sub, lp);
+    }
+
+    private Drawable inputBg() {
+        StateListDrawable d = new StateListDrawable();
+        GradientDrawable focused = new GradientDrawable();
+        focused.setShape(GradientDrawable.RECTANGLE);
+        focused.setColor(0xFF13253D);
+        focused.setCornerRadius(dp(12));
+        focused.setStroke(Math.max(1, dp(2)), 0xFF38BDF8);
+        GradientDrawable normal = new GradientDrawable();
+        normal.setShape(GradientDrawable.RECTANGLE);
+        normal.setColor(0xFF0B1729);
+        normal.setCornerRadius(dp(12));
+        normal.setStroke(Math.max(1, dp(1)), 0xFF28405F);
+        d.addState(new int[]{android.R.attr.state_focused}, focused);
+        d.addState(new int[]{}, normal);
+        return d;
+    }
+
+    private void styleUiInput(EditText e, String hint, int inputType) {
+        e.setHint(hint);
+        e.setTextColor(UI_TEXT);
+        e.setHintTextColor(0xFF6F86A0);
+        e.setTextSize(14);
+        e.setInputType(inputType);
+        e.setSingleLine(true);
+        e.setPadding(dp(12), 0, dp(12), 0);
+        e.setGravity(Gravity.CENTER_VERTICAL);
+        e.setBackground(inputBg());
+        e.setHighlightColor(0x5538BDF8);
+        e.setSelectAllOnFocus(false);
+    }
+
+    private void styleUiButton(Button b, boolean primary, float sp) {
+        b.setAllCaps(false);
+        b.setTextSize(sp);
+        b.setTextColor(primary ? Color.WHITE : UI_ACCENT);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setGravity(Gravity.CENTER);
+        b.setIncludeFontPadding(false);
+        b.setMinWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumWidth(0);
+        b.setMinimumHeight(0);
+        b.setPadding(dp(10), 0, dp(10), 0);
+        b.setStateListAnimator(null);
+        b.setElevation(0f);
+        if (primary) {
+            b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x55FFFFFF),
+                    gradientBg(0xFF0EA5E9, 0xFF2563EB, 14, 0), null));
+        } else {
+            b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x4438BDF8),
+                    roundedBg(0x1F38BDF8, 0x6638BDF8, 12), null));
+        }
     }
 
     /** v0.4.6：圆角卡片背景（可带描边）与按压水波纹，替代旧版一块纯色矩形。 */
@@ -926,13 +1125,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         int colon = endpoint.lastIndexOf(':');
         final String host = endpoint.substring(0, colon);
         final String port = endpoint.substring(colon + 1);
-        TextView t = new TextView(this);
-        t.setText(wireless ? (endpoint + "  [无线调试 TLS]") : endpoint);
-        t.setTextColor(Color.WHITE);
-        t.setTextSize(15);
+        TextView t = makeUiText(wireless ? (endpoint + "  ·  无线调试 TLS") : endpoint,
+                13, UI_TEXT, true);
         t.setGravity(Gravity.CENTER_VERTICAL);
-        t.setPadding(dp(10), dp(9), dp(10), dp(9));
-        t.setBackgroundColor(0x332196F3);
+        t.setPadding(dp(12), dp(11), dp(12), dp(11));
+        t.setBackground(deckBg(0x1A38BDF8, 0x3338BDF8));
         t.setClickable(true);
         t.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -945,7 +1142,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(4);
+        lp.topMargin = dp(6);
         scanResults.addView(t, lp);
     }
 
@@ -1788,45 +1985,52 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         enqueueTouch(pkt);
     }
 
-    /** v0.4.1：服务端通过现有视频连接发来 S_AUDIO_CONFIG + S_AUDIO（麦克风 PCM）；这里按头信息建 AudioTrack 并后台播放。 */
+    /** 服务端通过现有视频连接发来 S_AUDIO_CONFIG + S_AUDIO（麦克风 PCM）；这里按头信息建 AudioTrack 并后台播放。 */
+    private AudioTrack createRemoteAudioTrack(int rate, int ch) {
+        int chMask = ch == 2 ? AudioFormat.CHANNEL_OUT_STEREO : AudioFormat.CHANNEL_OUT_MONO;
+        int min = AudioTrack.getMinBufferSize(rate, chMask, AudioFormat.ENCODING_PCM_16BIT);
+        int bufSize = Math.max(min > 0 ? min * 2 : 8192, rate * ch * 2 / 25);
+        AudioTrack t = new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build())
+                .setAudioFormat(new AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(rate)
+                        .setChannelMask(chMask)
+                        .build())
+                .setBufferSizeInBytes(bufSize)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build();
+        t.play();
+        return t;
+    }
+
     private void configureRemoteAudio(int magic, int rate, int ch, int bits) {
-        if (magic != AUDIO_MAGIC || rate <= 0 || ch < 1 || ch > 2 || bits != 16) {
+        if (magic != AUDIO_MAGIC) return;
+        if (rate <= 0) {
+            // 服务端只有在用户关闭传音时才发 rate=0；不会因为检测到人声/杂音/静音而发。
             releaseAudioTrack();
-            if (magic == AUDIO_MAGIC && rate <= 0 && !micEnabled) {
-                logEvent("麦克风传音开关：关（目标机未采集/未播放声音）");
-            } else if (micEnabled) {
-                // v0.4.6：不做任何自动关闭/自动重连，开关保持用户设定的「开」；需要重试由用户手动关掉再开。
-                logEvent("目标机麦克风暂时没出声：开关仍保持开启（不自动关闭）；可手动关掉再开启重试");
-            } else {
-                logEvent("目标机麦克风暂时没出声：若刚开启请等助手连接；否则检查 RECORD_AUDIO 权限或目标机麦克风");
-            }
+            if (!micEnabled) logEvent("麦克风传音开关：关（目标机未采集/未播放声音）");
+            return;
+        }
+        if (ch < 1 || ch > 2 || bits != 16) {
+            releaseAudioTrack();
+            logEvent("目标机麦克风音频参数无效：" + rate + "Hz " + ch + "ch " + bits + "bit");
             return;
         }
         if (audioTrack != null && rate == audioRate && ch == audioChannels) return;
         releaseAudioTrack();
         try {
-            int chMask = ch == 2 ? AudioFormat.CHANNEL_OUT_STEREO : AudioFormat.CHANNEL_OUT_MONO;
-            int min = AudioTrack.getMinBufferSize(rate, chMask, AudioFormat.ENCODING_PCM_16BIT);
-            int bufSize = Math.max(min > 0 ? min * 2 : 8192, rate * ch * 2 / 25);
-            AudioTrack t = new AudioTrack.Builder()
-                    .setAudioAttributes(new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                            .build())
-                    .setAudioFormat(new AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(rate)
-                            .setChannelMask(chMask)
-                            .build())
-                    .setBufferSizeInBytes(bufSize)
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .build();
-            t.play();
+            final int playRate = rate;
+            final int playCh = ch;
             final int gen = audioSessionGen;
-            audioRate = rate;
-            audioChannels = ch;
+            AudioTrack t = createRemoteAudioTrack(playRate, playCh);
+            audioRate = playRate;
+            audioChannels = playCh;
             audioTrack = t;
-            logEvent("声音已开启（麦克风）：" + rate + "Hz " + (ch == 2 ? "立体声" : "单声道"));
+            logEvent("声音已开启（麦克风）：" + playRate + "Hz " + (playCh == 2 ? "立体声" : "单声道"));
             Thread th = new Thread(new Runnable() {
                 @Override public void run() {
                     while (connected && !destroyed && gen == audioSessionGen) {
@@ -1839,15 +2043,49 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         if (chunk == null) continue;
                         if (gen != audioSessionGen) return;
                         AudioTrack tr = audioTrack;
-                        if (tr == null) continue;
+                        if (tr == null) {
+                            // 播放器被系统回收/重建失败：保持传音开关不变，重建后继续播放。
+                            try {
+                                AudioTrack fresh = createRemoteAudioTrack(playRate, playCh);
+                                if (gen == audioSessionGen) {
+                                    audioTrack = fresh;
+                                    logEvent("声音播放已恢复");
+                                } else {
+                                    try { fresh.release(); } catch (Throwable ignored) {}
+                                }
+                            } catch (Throwable t) {
+                                Log.w(TAG, "audio playback rebuild failed", t);
+                            }
+                            continue;
+                        }
+                        boolean rebuild = false;
                         try {
                             int off = 0;
                             while (off < chunk.length) {
                                 int w = tr.write(chunk, off, chunk.length - off);
-                                if (w <= 0) break;
+                                if (w <= 0) { rebuild = true; break; }
                                 off += w;
                             }
-                        } catch (Throwable ignored) {}
+                        } catch (Throwable t) {
+                            rebuild = true;
+                        }
+                        if (rebuild && gen == audioSessionGen) {
+                            // AudioTrack.write 返回错误（如 ERROR_DEAD_OBJECT）：释放旧轨并重建，不关闭传音。
+                            try { tr.stop(); } catch (Throwable ignored) {}
+                            try { tr.release(); } catch (Throwable ignored) {}
+                            if (audioTrack == tr) audioTrack = null;
+                            try {
+                                AudioTrack fresh = createRemoteAudioTrack(playRate, playCh);
+                                if (gen == audioSessionGen) {
+                                    audioTrack = fresh;
+                                    logEvent("声音播放已自动恢复");
+                                } else {
+                                    try { fresh.release(); } catch (Throwable ignored) {}
+                                }
+                            } catch (Throwable t) {
+                                Log.w(TAG, "audio playback rebuild failed", t);
+                            }
+                        }
                     }
                 }
             }, "jkc-audio-play");
@@ -1890,11 +2128,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit().putBoolean("mic_on", on).apply();
         } catch (Throwable ignored) {}
         updateMicUi();
-        logEvent(on ? "麦克风传音开关：开（持续采集周围声音，不会自动关闭）"
+        logEvent(on ? "麦克风传音开关：开（持续采集，只由用户手动关闭）"
                 : "麦克风传音开关：关（用户手动关闭，停止采集和播放）");
         if (userAction && !destroyed) {
             try {
-                Toast.makeText(this, on ? "麦克风传音已开启（不会自动关闭，需手动关闭）" : "麦克风传音已关闭",
+                Toast.makeText(this, on ? "麦克风传音已开启（持续采集，需手动关闭）" : "麦克风传音已关闭",
                         Toast.LENGTH_SHORT).show();
             } catch (Throwable ignored) {}
         }
@@ -2108,14 +2346,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void stopTargetMicHelperAsync() {
-        final SelfAdb a = adb;
-        final int sdk = activeTargetSdk;
-        if (a == null || sdk >= 30) return;
+        stopTargetMicHelperAsync(adb, activeTargetSdk, false);
+    }
+
+    /** 关闭传音（force=false，若用户又立刻开启则跳过）或断开连接（force=true）时停止目标机助手。 */
+    private void stopTargetMicHelperAsync(final SelfAdb a, final int sdk, final boolean force) {
+        if (a == null || sdk < 0 || sdk >= 30) return;
         Thread t = new Thread(new Runnable() {
             @Override public void run() {
-                try {
-                    a.shell("am stopservice -n " + MIC_HELPER_PKG + "/.MicService 2>/dev/null", 3000L);
-                } catch (Throwable ignored) {}
+                synchronized (micHelperLock) {
+                    // 与开启线程串行：若用户在关掉后立刻又开启，这里不再把新启动的助手停掉。
+                    if (!force && micEnabled) return;
+                    try {
+                        a.shell("am stopservice -n " + MIC_HELPER_PKG + "/.MicService 2>/dev/null", 3000L);
+                    } catch (Throwable ignored) {}
+                }
             }
         }, "jkc-mic-helper-stop");
         t.setDaemon(true);
@@ -2282,6 +2527,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void closeConnection() {
+        final SelfAdb stopAdb = adb;
+        final int stopSdk = activeTargetSdk;
         connected = false;
         activeTargetSdk = -1;
         videoW = 0;
@@ -2305,6 +2552,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         SelfAdb.Stream sh = serverLogStream;
         serverLogStream = null;
         if (sh != null) try { sh.close(); } catch (Throwable ignored) {}
+        // 断开连接后目标机服务端已结束，同步停掉 Android 9/10 的麦克风助手，避免继续占用麦克风。
+        stopTargetMicHelperAsync(stopAdb, stopSdk, true);
     }
 
     /** 记录一条日志（内存环形缓冲，最多 60 行），并输出到 logcat；长按日志弹窗从这里读取。 */
@@ -2400,27 +2649,28 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             logEvent("目标机 Android API " + targetSdk + "：ADB Shell 自带录音权限，直接麦克风采集");
             return;
         }
-        try {
-            logEvent("目标机 Android API " + (targetSdk < 0 ? "未知" : String.valueOf(targetSdk))
-                    + "：安装并启动免 root 麦克风助手（自动授予录音权限）...");
-            String path = a.shell("pm path " + MIC_HELPER_PKG + " 2>/dev/null", 3000L);
-            if (path == null || !path.contains("package:")) {
+        synchronized (micHelperLock) {
+            try {
+                logEvent("目标机 Android API " + (targetSdk < 0 ? "未知" : String.valueOf(targetSdk))
+                        + "：更新并启动免 root 麦克风助手 v1.1（持续采集，不做内容检测）...");
+                // v0.4.7：每次都推送并覆盖安装最新助手，避免目标机残留旧版助手（旧版存在自动 stopSelf 竞态）。
                 File helper = extractAsset(ASSET_MIC_HELPER);
                 a.push(helper, REMOTE_MIC_HELPER, 30000L);
                 String ins = a.shell("pm install -r -g " + REMOTE_MIC_HELPER + " 2>&1", 30000L);
                 logEvent("目标机麦克风助手安装：" + oneLine(ins));
-            } else {
-                try {
-                    a.shell("pm grant " + MIC_HELPER_PKG + " android.permission.RECORD_AUDIO 2>/dev/null", 2500L);
-                } catch (Throwable ignored) {}
-                logEvent("目标机已有麦克风助手，已确认录音权限");
+                if (ins != null && ins.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE")) {
+                    logEvent("目标机旧助手签名不一致：卸载旧助手后重新安装 v1.1");
+                    a.shell("pm uninstall " + MIC_HELPER_PKG + " 2>&1", 10000L);
+                    ins = a.shell("pm install -r -g " + REMOTE_MIC_HELPER + " 2>&1", 30000L);
+                    logEvent("目标机麦克风助手安装（重试）：" + oneLine(ins));
+                }
+                String start = a.shell("am start-foreground-service -n " + MIC_HELPER_PKG + "/.MicService"
+                        + " --es host 127.0.0.1 --ei port 5560 2>&1 || am startservice -n "
+                        + MIC_HELPER_PKG + "/.MicService --es host 127.0.0.1 --ei port 5560 2>&1", 5000L);
+                logEvent("目标机麦克风助手启动：" + oneLine(start));
+            } catch (Throwable t) {
+                logEvent("目标机麦克风助手准备失败（不影响画面/触控）：" + oneLine(String.valueOf(t.getMessage())));
             }
-            String start = a.shell("am start-foreground-service -n " + MIC_HELPER_PKG + "/.MicService"
-                    + " --es host 127.0.0.1 --ei port 5560 2>&1 || am startservice -n "
-                    + MIC_HELPER_PKG + "/.MicService --es host 127.0.0.1 --ei port 5560 2>&1", 5000L);
-            logEvent("目标机麦克风助手启动：" + oneLine(start));
-        } catch (Throwable t) {
-            logEvent("目标机麦克风助手准备失败（不影响画面/触控）：" + oneLine(String.valueOf(t.getMessage())));
         }
     }
 
@@ -2510,7 +2760,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if (l == cutL && t == cutT && r == cutR && b == cutB) return false;
             cutL = l; cutT = t; cutR = r; cutB = b;
             if (panel != null) {
-                panel.setPadding(dp(10) + cutL, dp(10) + cutT, dp(10) + cutR, dp(10));
+                panel.setPadding(dp(PANEL_PAD_DP) + cutL, dp(PANEL_PAD_DP) + cutT,
+                        dp(PANEL_PAD_DP) + cutR, dp(PANEL_PAD_DP) + cutB);
             }
             return true;
         }

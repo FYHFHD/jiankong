@@ -1,0 +1,39 @@
+简控 v0.4.7 静态核对报告
+
+一、版本与产物
+- 客户端 AndroidManifest.xml：versionCode=28 / versionName=0.4.7；package com.jkc.remote.simple；minSdk 24 / targetSdk 28；权限 INTERNET + RECORD_AUDIO。
+- 目标机助手 AndroidManifest.xml：package com.jkc.mic；versionCode=2 / versionName=1.1。
+- aapt dump badging：package name='com.jkc.remote.simple' versionCode='28' versionName='0.4.7'；bundle 内 assets/jkc_mic_helper.apk：versionCode='2' versionName='1.1'。
+- 客户端 APK：简控-v0.4.7.apk，173,378 字节，SHA-256 57217c80368eb94d273daa4bd8787d291525bc1a2d7bf230aae9eb8445153596。
+- APK 签名：v2=true / v3=true；证书 SHA-256 6f0bb5d6710e210ff6f249c4a0c6f474a8efc4561a0703081d4ad11e461da5d9（与 v0.2.0–v0.4.6 一致，可直接覆盖安装）。
+- 构建产物：build/classes.dex（120,896 字节，SHA-256 c029953fa75c56851feb786875b0c64d6a200ac144bef023cab3e81bee48de84）；client/assets/jkc_simple_server.dex（31,240 字节，SHA-256 1ff5aefd1075fc1a7eaa682b947fbd79ef2dfe0ba39ab9d188726b9f4c7df304）；client/assets/jkc_mic_helper.apk（12,432 字节，SHA-256 13ad59eb6bee56cf5d2e3c23899f16f3f13b4fcb1628cfdb193e5aae0a4ce92f）。
+- 客户端 APK 内 assets/jkc_simple_server.dex 与 assets/jkc_mic_helper.apk 的 SHA-256 分别与构建产物一致。
+
+二、传音自动终结路径清理核对
+- [PASS] 源码全量检索：MicCapture / MicService / Server / MainActivity 无 onMicFailed、micError、micState=-1、hasNonZeroPcm、sawSignal、静音计时、人声/杂音判断。
+- [PASS] MicCapture.Sink 仅声明 onMicReady(rate, channels) 与 offerAudio(data, len)；采集循环不做内容判断，PCM 原样 offerAudio。
+- [PASS] MicCapture.runHelperBridge：ServerSocket 监听 127.0.0.1:5560 常驻 accept 循环，1s soTimeout 仅用于检查 running；助手断线后继续 accept；只有 stop() 退出。
+- [PASS] MicCapture.runDirect：openDirectRecord 失败每 500ms 重试（日志 2s 限频）；read 返回负值/异常释放 AudioRecord 后自动重开，仅 stop() 退出。
+- [PASS] Server.Session：micState 仅 0/1/-2；pumpAudio 仅在 -2 发送 S_AUDIO_CONFIG(rate=0)，采集重试不发送 rate=0；setMicEnabled 只有 OFF/closeQuietly 才 stop MicCapture。
+- [PASS] MicService（助手）：无 stopSelf 调用（dex strings 无 stopSelf）；work() 外层 while(isActive) 持续重连回环与重开 AudioRecord；generation 隔离旧线程；仅 onDestroy 停止；START_STICKY。
+- [PASS] MainActivity：每次 prepareTargetMicHelper 都 push + pm install -r -g 覆盖安装助手 v1.1，含 INSTALL_FAILED_UPDATE_INCOMPATIBLE 卸载重装兜底；micHelperLock 串行化启动/停止；closeConnection 强制 am stopservice 助手；AudioTrack write 报错自动重建；configureRemoteAudio 删除「可手动关掉再开启重试」失败终结提示。
+- [PASS] 助手 APK 内 Dex 无 stopSelf、无静音/人声检测字符串；服务端 Dex 无 onMicFailed，含 continuous / keep listening / reopening capture 日志字符串；客户端 Dex 含新首页字符串「无客户端」「连接目标设备」「无线调试配对」等。
+
+三、首页界面静态核对
+- [PASS] panel 改为 MATCH_PARENT 深色三段渐变背景（#060D18/#0B1A2E/#102843）+ ScrollView(fillViewport) + 内层纵向 content。
+- [PASS] 品牌区：渐变圆角「简」徽标 +「简控」25sp 粗体 + 副标题 + v0.4.7 胶囊标签。
+- [PASS] 卡片：连接状态、连接目标、无线调试配对、附近设备、麦克风传声共 5 张圆角卡片（16dp 圆角、#E6101E33 底、淡描边）。
+- [PASS] 输入框：StateListDrawable 聚焦蓝描边/默认淡描边，12dp 圆角，高 48/46dp，统一 hint/文字颜色。
+- [PASS] 按钮：连接目标设备为蓝青渐变主按钮 + Ripple；配对/扫描为描边胶囊按钮 + Ripple；均 setAllCaps(false)、粗体、去默认最小宽高与状态动画。
+- [PASS] 麦克风开关：蓝色 track / 白色 thumb 的 Switch，配标题与「只由你手动关闭」说明。
+- [PASS] 挖孔安全区：updateCutout 使用 PANEL_PAD_DP=16 加 cut inset 设置 panel padding。
+- [PASS] 连接后 panel 仍 setVisibility(GONE)，断开后恢复 VISIBLE，侧边操控台/参数面板/日志弹窗逻辑未改。
+
+四、构建与测试
+- [PASS] 服务端/客户端/助手 android-36 SDK 编译通过（javac -source 8 -target 8）。
+- [PASS] R8 压缩服务端/客户端通过，生成 build/classes.dex 与 client/assets/jkc_simple_server.dex。
+- [PASS] 麦克风助手 APK 构建、对齐、v2/v3 签名通过并打入客户端 assets。
+- [PASS] 客户端 APK zipalign + apksigner v2/v3 验签通过。
+- [PASS] JVM 自检 50/50。
+- [PASS] SPAKE2 BoringSSL oracle 512/512。
+- [INFO] 未真机实测：当前环境无 Android 真机/模拟器；首页排版、传音持续性与断线重连需用户真机验证。

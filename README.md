@@ -3,6 +3,8 @@
 > 安卓局域网 ADB 直连远程控制——目标机免装 App、控制端极简低占用、扫描即连。
 > GitHub 仓库：https://github.com/FYHFHD/jiankong
 
+> **v0.4.7** 传音中断彻底修复 + 首页连接面板改版：v0.4.6 源码中已无人声/杂音/静音判断，但采集链路仍有多条「一出错就结束且不再恢复」的路径——Android 9/10 助手 `MicService` 的 `finally` 在异常/重复启动竞态时调用 `stopSelf()` 杀掉自己；助手与服务端回环桥都只连一次/accept 一次；服务端 `onMicFailed` 会发 `S_AUDIO_CONFIG(rate=0)` 让控制端停播并置空采集；Android 11+ 直采 read 异常直接退出；控制端 `AudioTrack.write` 报错不重建；目标机旧助手因 `pm path` 已存在而永不覆盖。本版把整条链路改成「只采集、不检测、不自动结束」：`MicCapture` 常驻监听/异常自动重开，助手 v1.1 删除 `stopSelf` 并用 generation 隔离重复启动、内部无限重连/重开，服务端只在用户关闭时发 `rate=0`，控制端每次强制覆盖安装助手 v1.1、播放器写错自动重建、断开连接停助手。首页改为深色渐变 + 圆角卡片 + 统一输入框/按钮风格。
+
 > **v0.4.6** 侧边操控台改版 + 实时参数面板：旧版单列 6 个窄文字按钮改为圆角深色卡片 + 两列网格（拖动/隐藏在顶部窄条，返回|主页、多任务|传声、参数整行），高度约从 258dp 降到 166dp；新增「参数」按钮（默认关闭、可随时开启并记住状态），开启后显示可拖动实时参数浮窗：延迟估算（触摸通道 PING/PONG 的 RTT÷2 + 客户端解码耗时）、实时/峰值/平均码率（视频/音频分项）、本次传输数据 MB、接收 FPS、丢帧/音频丢块、TCP 丢包（恒为 0）、PING 丢失、画面/触控分辨率与旋转、音频采样率/声道、连接时长、音队列。
 
 > **v0.4.5** 彻底删掉底层的自动检测/自动重启：v0.4.4 在 `MicCapture` 里加的数字静音检测（有声音后连续 2.5 秒全零就判定异常并停采重启）会导致「前面几段声音、后面直接没声」，本版连同服务端 1.2 秒自动重启、控制端 1.3 秒自动恢复、12 秒看门狗、助手 `START_STICKY` 全部移除。现在传音开关只受用户手动控制：**开启就持续传，关闭才停**；不做任何人声、静音、环境噪音检测，也不自动重连/重启，需要恢复时由用户手动关掉再开。
@@ -13,17 +15,17 @@
 
 > **v0.4.2** 修复 v0.4.1 声音无输出与打开不弹麦克风授权：控制端新增 `RECORD_AUDIO` 并在打开时申请系统授权弹窗；目标机 Android 9/10 的 ADB Shell 没有 `RECORD_AUDIO`，因此控制端通过 ADB 免 root 自动推送并 `pm install -r -g` 安装极小「简控麦克风助手」（`com.jkc.mic`，约 12KB，自动授予录音权限），由助手用系统原生 `AudioRecord(MIC)` 采集，经目标机内部回环 `127.0.0.1:5560` 交给服务端，音频仍复用现有视频 TCP 连接（`S_AUDIO_CONFIG(19)` / `S_AUDIO(20)`），**不新增局域网音频端口**；Android 11+ 目标机仍由服务端直接 `AudioRecord(MIC)` 采集。继续保留 v0.4.0 双向音量同步、v0.3.8 电视连接修复、v0.3.7 编码回退与 16:9 适配、v0.3.6 标准 ADB 签名。
 
-**当前版本：v0.4.6**（`versionCode 27`，`com.jkc.remote.simple`，minSdk 24 / targetSdk 28，权限 `INTERNET` + `RECORD_AUDIO`）
+**当前版本：v0.4.7**（`versionCode 28`，`com.jkc.remote.simple`，minSdk 24 / targetSdk 28，权限 `INTERNET` + `RECORD_AUDIO`；目标机助手 v1.1 / `versionCode 2`）
 
 <img src="brand/icon_v0.2.0/icon_1024.png" width="180" alt="简控图标">
 
 ## 下载 / 产物
 
-- 安装包：**[GitHub Release v0.4.6 · JianKong-v0.4.6.apk](https://github.com/FYHFHD/jiankong/releases/download/v0.4.6/JianKong-v0.4.6.apk)**
+- 安装包：**[GitHub Release v0.4.7 · JianKong-v0.4.7.apk](https://github.com/FYHFHD/jiankong/releases/download/v0.4.7/JianKong-v0.4.7.apk)**
 - 大小：**173,378 字节（约 169.3 KB）**
-- SHA-256：`6e09e0048e78ce0c6860bd874f103f2c8ce6752b65172ec59e572bcb16499107`
-- v2/v3 签名校验通过；与 v0.2.0–v0.4.3 同签名，**可直接覆盖安装，不要卸载旧版、不要清应用数据**（卸载/清数据会删除已保存的密钥，需要重新授权/配对）
-- 历史版本：v0.4.6、v0.4.5、v0.4.4、v0.4.3、v0.4.2、v0.4.1、v0.4.0、v0.3.8、v0.3.7、v0.3.6、v0.2.0 均已发布；完整版本记录见 [Releases](https://github.com/FYHFHD/jiankong/releases)
+- SHA-256：`57217c80368eb94d273daa4bd8787d291525bc1a2d7bf230aae9eb8445153596`
+- v2/v3 签名校验通过；与 v0.2.0–v0.4.6 同签名，**可直接覆盖安装，不要卸载旧版、不要清应用数据**（卸载/清数据会删除已保存的密钥，需要重新授权/配对）
+- 历史版本：v0.4.7、v0.4.6、v0.4.5、v0.4.4、v0.4.3、v0.4.2、v0.4.1、v0.4.0、v0.3.8、v0.3.7、v0.3.6、v0.2.0 均已发布；完整版本记录见 [Releases](https://github.com/FYHFHD/jiankong/releases)
 
 ## 它能做什么
 
@@ -32,16 +34,16 @@
     - 首次连接（或从 v0.3.4 及更早升级的第一次）目标机弹 USB 调试授权时，勾选“始终允许使用这台计算机进行调试”再点“确定”，adbd 把公钥写入 `/data/misc/adb/adb_keys`，之后每次连接都用 `AUTH_SIGNATURE` 直接通过；连接后通过 shell 把目标机 `adb_allowed_connection_time` 设为 `0`（永不过期，防御 Android 10 默认 7 天过期）。当前 ADB 连接存活时重复点“连接”直接复用，不再重新认证。
     - 如果目标机已在 v0.3.5 时允许过 v2 密钥，升级 v0.3.8 沿用同一密钥文件，**无需再弹授权**即可通过。
   - **Android 11+ 无线调试（随机端口）**：目标机「开发者选项 → 无线调试 → 使用配对码配对设备」弹窗里查看**配对端口**和**6 位配对码**，在「配对端口 / 配对码(6位)」填入后点「配对」；**配对成功后自动用系统 mDNS（NsdManager，`_adb-tls-connect._tcp`）找到该机的无线调试连接端口、回填并自动点连接**。配对密钥保存为 `jkc_tls_key.bin`（与 5555 密钥分开），配对一次即可复用。
+- **初始连接页（v0.4.7 改版）**：深色渐变背景 + 可滚动圆角卡片布局，顶部品牌徽标/标题/v0.4.7 标签；「连接状态」「连接目标」「无线调试配对」「附近设备」「麦克风传声」分区明确；输入框统一 12dp 圆角与聚焦蓝描边，主按钮「连接目标设备」为蓝青渐变 + 按压水波纹，配对/扫描为描边胶囊按钮，麦克风开关为蓝/灰配色。连接后仍自动隐藏为全屏画面，断开后回到改版首页。
 - **侧边悬浮操控台（v0.4.6 改版）**：连接后显示在画面上的圆角深色卡片（126dp 宽、约 166dp 高），替代旧版 56dp 宽、6 行约 258dp 高的单列窄条；顶部窄条为「拖动」（拖动整个操控台并记住位置，长按看日志）与「隐藏」（缩成可拖动小标签「按键」），下面两列为 `返回 | 主页`、`多任务 | 传声关/开`，最后一行整行 `参数关/开`。按钮带圆角、描边、按压水波纹，传声开为绿色、参数开为蓝色。
 - **实时参数面板（v0.4.6 新增，默认关闭）**：点操控台「参数关」开启，再点变「参数开」关闭，状态持久化在 `stats_on`（默认 false）。参数浮窗可整张卡片按住拖动并记住位置（`statsx/statsy`），每 0.5 秒刷新：延迟估算（`RTT÷2 + 客户端解码耗时`，其中 RTT 由触控通道每 1 秒 `C_PING=6` → 服务端原样回显 `S_PONG=7` 测得，解码耗时按 `ptsUs` 记录入队到 `MediaCodec` 输出时刻）、实时/峰值/平均码率、视频/音频分项 Mbps、本次累计数据 MB（视频/音频分项）、接收 FPS、丢帧数、音频丢块数、TCP 丢包（恒 0，TCP 可靠）、PING 丢失数、画面/触控分辨率、横竖屏与旋转角度、音频采样率/声道、连接时长、音频播放队列长度。统计字段只读，不参与传输/解码/开关决策；关闭参数面板即停止刷新和 PING。
-- **麦克风传声开关（v0.4.3 引入，v0.4.5 改为纯手动控制、无任何自动检测/自动重启；开启后复用现有连接、不开独立端口）**：
-  - 连接面板 `麦克风传音` 开关默认关闭；连接后侧边条「传声关/传声开」可随时切换。关闭时控制端不安装/启动助手，服务端不启动 `MicCapture`、停止录音/回环并清空队列，Android 9/10 助手会被 `am stopservice` 停掉；开启时才启动采集。
-  - 服务端 `MicCapture.java` 用 `AudioRecord` 的 `AudioSource.MIC`（值 1）采集目标机麦克风/周围外放声音，依次尝试 48kHz 立体声、48kHz 单声道、44.1kHz 立体声、44.1kHz 单声道，最后用 `DEFAULT`（值 0）单声道兜底；全部 16-bit PCM。
-  - 采集成功：日志 `mic capture started 48000Hz 2ch source=MIC`，在编码循环内先发 `S_AUDIO_CONFIG(19)`（16 字节：`[magic "JKCA"][sampleRate][channels][bits=16]`），随后把 20ms PCM 块用 `S_AUDIO(20)` 包**复用视频 TCP 连接**发出，不再监听 5558 端口。
-  - 采集失败（例如目标机 Shell 没有 `RECORD_AUDIO` 权限、或设备无麦克风）：日志 `mic capture unavailable (RECORD_AUDIO denied or unsupported): …`，向控制端发 `S_AUDIO_CONFIG` 且 `sampleRate=0`；控制端日志提示 `目标机麦克风没传出声：系统未授予 RECORD_AUDIO 权限或设备不支持麦克风采集`，视频/触控/音量同步仍正常。
-  - 控制端收到 `S_AUDIO_CONFIG` 后创建 `AudioTrack`（USAGE_MEDIA / CONTENT_TYPE_MOVIE，流模式）并启动独立播放线程；收到 `S_AUDIO` 把 PCM 放入 16 块有界队列播放，队列满丢旧块，避免阻塞视频读取；连接断开释放 AudioTrack。
-  - 音频包由 `Server.encodeLoop()` 单线程内的 `pumpAudio()` 发送，复用会话 `txBuf/out`，不与视频包并发写 socket。
-  - **v0.4.5 纯手动控制**：`setMicEnabled(false, userAction=false)` 的非用户关闭请求直接忽略；`Server.setMicEnabled` 仅在收到客户端关闭命令 `C_AUDIO_MIC=0` 时才停采；`MicCapture` 已彻底删除 v0.4.4 的数字静音检测（`hasNonZeroPcm`/`sawSignal`/2.5 秒全零判定），采集到 PCM 原样转发直到用户关闭；服务端删除 1.2 秒自动重启线程，控制端删除 `scheduleMicRecover` 自动重发与 `jkc-mic-watchdog` 看门狗，助手 `MicService` 恢复 `START_NOT_STICKY`。若目标机采集真的失败，开关仍保持「开」，日志提示「目标机麦克风暂时没出声：开关仍保持开启（不自动关闭）；可手动关掉再开启重试」，不会自动重连或改动开关。
+- **麦克风传声开关（v0.4.3 引入，v0.4.7 彻底删除所有自动终结路径；开启后复用现有连接、不开独立端口）**：
+  - 连接首页「麦克风传声」开关默认关闭；连接后侧边条「传声关/传声开」可随时切换。关闭时控制端不安装/启动助手，服务端停止 `MicCapture`、录音/回环并清空队列，Android 9/10 助手会被 `am stopservice` 停掉；开启后才采集。
+  - 服务端 `MicCapture.java` 用 `AudioRecord` 的 `AudioSource.MIC`（值 1）采集，依次尝试 48kHz 立体声、48kHz 单声道、44.1kHz 立体声、44.1kHz 单声道，最后用 `DEFAULT`（值 0）单声道兜底；全部 16-bit PCM，**不做任何内容检测**。
+  - 采集成功：日志 `mic capture started 48000Hz 2ch source=MIC (continuous)`，在编码循环内先发 `S_AUDIO_CONFIG(19)`（16 字节：`[magic "JKCA"][sampleRate][channels][bits=16]`），随后把 20ms PCM 块用 `S_AUDIO(20)` 包**复用视频 TCP 连接**发出，不新增局域网端口。
+  - **v0.4.7 常驻采集**：`MicCapture` 删除 `onMicFailed`/`micState=-1`；Android 11+ 直采打开失败每 500ms 重试，`AudioRecord.read()` 返回负值/异常时释放后自动重开，read 返回 0 继续；Android 9/10 回环 `127.0.0.1:5560` 常驻 accept，助手断线后继续等待重连并继续转发。`Server.pumpAudio()` 只在用户关闭（`micState=-2`）时发送 `rate=0`，采集重试期间不打断控制端播放。
+  - **助手 v1.1（Android 9/10）**：删除 `stopSelf` 与一切自动关闭；`generation` 隔离重复 `onStartCommand` 的旧线程；回环断开/读取异常/麦克风失效时内部无限重连并重新打开 `AudioRecord`，只由 `onDestroy`（用户关或断开连接）停止；`START_STICKY` 仅用于系统回收重建。控制端每次连接/开启都 `push` 并 `pm install -r -g` 覆盖安装 v1.1，遇到签名不一致先卸载再装；启动/停止用 `micHelperLock` 串行，断开连接时强制停助手。
+  - **控制端播放自愈**：`AudioTrack.write()` 返回错误或音轨为空时自动释放并重建（不改传音开关、不中断播放线程）；`configureRemoteAudio()` 收到 `rate=0` 才释放播放器。
 - **双向音量同步（v0.4.0，保留）**：
   - 服务端通过 `ServiceManager` 取 `IAudioService`，反射调用 `getStreamVolume/getStreamMaxVolume/setStreamVolume` 读写目标机 `STREAM_MUSIC`；在编码循环里每 250ms 检查一次，变化时向控制端发 `S_VOLUME(18)` 包（`[4B cur][4B max]`）。
   - 控制端用 `AudioManager` 每 250ms 检测本地媒体音量；用户按手机音量键变化时向目标机发 `C_VOLUME(4)` 包（`[4B level][4B max]`，走触控通道 5557）；服务端按目标机最大档位等比换算后写入。
@@ -105,8 +107,8 @@ KS=/path/to/your.keystore KS_PASS=... KEY_ALIAS=... KEY_PASS=... \
 bash scripts/build.sh
 ```
 
-- 不设置 `KS` 输出未签名 `简控-v0.4.2-unsigned.apk`；设置后输出已签名 `简控-v0.4.2.apk`。
-- 本版构建产物：`build/classes.dex` SHA-256 `a5f00b647af8a3cbb799462b2cec48060fdeab07a227f3ae7553c3c91d7b3524`（102,676 字节）；`client/assets/jkc_simple_server.dex` SHA-256 `1218e803fdfc3aa4d605681b1bf03c1614b035ac86912425cf5a9ebf67761903`（27,408 字节）。
+- 不设置 `KS` 输出未签名 `简控-v0.4.7-unsigned.apk`；设置后输出已签名 `简控-v0.4.7.apk`。
+- 本版构建产物：`build/classes.dex` SHA-256 `c029953fa75c56851feb786875b0c64d6a200ac144bef023cab3e81bee48de84`（120,896 字节）；`client/assets/jkc_simple_server.dex` SHA-256 `1ff5aefd1075fc1a7eaa682b947fbd79ef2dfe0ba39ab9d188726b9f4c7df304`（31,240 字节）；`client/assets/jkc_mic_helper.apk` SHA-256 `13ad59eb6bee56cf5d2e3c23899f16f3f13b4fcb1628cfdb193e5aae0a4ce92f`（12,432 字节）。
 
 ## 仓库结构
 
